@@ -222,8 +222,10 @@ function parseTarget(target: string): { file: string; from: number | null; to: n
   return { file: match[1] ?? target, from, to };
 }
 
-function overlaps(a: Span, b: Span): boolean {
-  return a.path === b.path && a.startLine <= b.endLine && b.startLine <= a.endLine;
+/** At least half of `span`'s lines lie inside one of `shown`. */
+function covered(span: Span, shown: readonly Span[]): boolean {
+  const lines = span.endLine - span.startLine + 1;
+  return shown.some((s) => s.path === span.path && (Math.min(s.endLine, span.endLine) - Math.max(s.startLine, span.startLine) + 1) * 2 >= lines);
 }
 
 /**
@@ -268,11 +270,11 @@ function runLike(root: string, target: string): Report {
   const matches: { cluster: Cluster; yours: Span[]; theirs: Span[] }[] = [];
   for (const cluster of findClusters(scans)) {
     const yours = [...new Map(cluster.places.filter(isYours).map((p) => [`${p.startLine}-${p.endLine}`, shown(p)])).values()];
-    // Each place in the repo is listed once, under the biggest match that has it.
-    const theirs = cluster.places
-      .filter(isTheirs)
-      .map(span)
-      .filter((t) => !matches.some((m) => m.theirs.some((s) => overlaps(s, t))));
+    // A match for lines already shown lists only the repo places not shown yet, so one place appears once;
+    // a match for other lines of yours lists all of its places.
+    const all = cluster.places.filter(isTheirs).map(span);
+    const seen = yours.every((y) => covered(y, matches.flatMap((m) => m.yours)));
+    const theirs = seen ? all.filter((t) => !covered(t, matches.flatMap((m) => m.theirs))) : all;
     if (yours.length === 0 || theirs.length === 0) continue;
     matches.push({ cluster, yours, theirs });
   }
