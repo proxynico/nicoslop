@@ -1,0 +1,253 @@
+import ts from 'typescript';
+
+export const MIN_TOKENS = 60;
+
+type Token = { start: number; end: number; exact: string; norm: Norm };
+type Norm = { kind: 'fixed'; text: string } | { kind: 'local'; name: string };
+
+export type Window = {
+  list: number;
+  first: number;
+  last: number;
+  tokenStart: number;
+  tokenEnd: number;
+  norm: bigint | number;
+};
+
+export type FileScan = {
+  path: string;
+  tokens: Token[];
+  lineStarts: readonly number[];
+  windows: Window[];
+};
+
+const LITERALS = new Map<ts.SyntaxKind, string>([
+  [ts.SyntaxKind.StringLiteral, '$str'],
+  [ts.SyntaxKind.NoSubstitutionTemplateLiteral, '$str'],
+  [ts.SyntaxKind.TemplateHead, '$str'],
+  [ts.SyntaxKind.TemplateMiddle, '$str'],
+  [ts.SyntaxKind.TemplateTail, '$str'],
+  [ts.SyntaxKind.NumericLiteral, '$num'],
+  [ts.SyntaxKind.BigIntLiteral, '$num'],
+  [ts.SyntaxKind.RegularExpressionLiteral, '$re'],
+]);
+
+/** On-screen text and JSX attribute strings are content, so two screens that differ only there are not copies. */
+function isJsxContent(node: ts.Node): boolean {
+  return ts.isJsxText(node) || (ts.isStringLiteral(node) && ts.isJsxAttribute(node.parent));
+}
+
+function scriptKind(path: string): ts.ScriptKind {
+  if (path.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (path.endsWith('.ts') || path.endsWith('.mts') || path.endsWith('.cts')) return ts.ScriptKind.TS;
+  if (path.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  return ts.ScriptKind.JS;
+}
+
+function bindingNames(name: ts.BindingName, into: string[]): void {
+  if (ts.isIdentifier(name)) {
+    into.push(name.text);
+    return;
+  }
+  for (const element of name.elements) {
+    if (ts.isBindingElement(element)) bindingNames(element.name, into);
+  }
+}
+
+function isTopLevel(node: ts.Node): boolean {
+  let parent = node.parent;
+  while (parent && (ts.isVariableDeclarationList(parent) || ts.isVariableStatement(parent))) parent = parent.parent;
+  return parent !== undefined && ts.isSourceFile(parent);
+}
+
+/** Names declared inside functions and blocks, which a copy can rename without changing behavior. */
+function localNames(sf: ts.SourceFile): Set<string> {
+  const topLevel = new Set<string>();
+  const declared: string[] = [];
+  const visit = (node: ts.Node): void => {
+    const names: string[] = [];
+    if (ts.isParameter(node) || ts.isVariableDeclaration(node)) bindingNames(node.name, names);
+    else if (ts.isTypeParameterDeclaration(node)) names.push(node.name.text);
+    else if (
+      (ts.isFunctionDeclaration(node) ||
+        ts.isClassDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isInterfaceDeclaration(node) ||
+        ts.isTypeAliasDeclaration(node) ||
+        ts.isEnumDeclaration(node)) &&
+      node.name
+    ) {
+      names.push(node.name.text);
+    } else if (ts.isImportClause(node) && node.name) topLevel.add(node.name.text);
+    else if (ts.isNamespaceImport(node) || ts.isImportSpecifier(node) || ts.isImportEqualsDeclaration(node)) {
+      topLevel.add(node.name.text);
+    }
+    if (names.length > 0) {
+      if (isTopLevel(node)) for (const name of names) topLevel.add(name);
+      else declared.push(...names);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return new Set(declared.filter((name) => !topLevel.has(name)));
+}
+
+/** True when the identifier names a property, key, tag, or type, which stays fixed across a renamed copy. */
+function isFixedName(id: ts.Identifier): boolean {
+  const parent = id.parent;
+  if (ts.isPropertyAccessExpression(parent)) return parent.name === id;
+  if (ts.isQualifiedName(parent)) return true;
+  if (
+    ts.isPropertyAssignment(parent) ||
+    ts.isPropertyDeclaration(parent) ||
+    ts.isPropertySignature(parent) ||
+    ts.isMethodDeclaration(parent) ||
+    ts.isMethodSignature(parent) ||
+    ts.isGetAccessorDeclaration(parent) ||
+    ts.isSetAccessorDeclaration(parent) ||
+    ts.isEnumMember(parent) ||
+    ts.isJsxAttribute(parent)
+  ) {
+    return parent.name === id;
+  }
+  if (ts.isBindingElement(parent)) return parent.propertyName === id || (parent.propertyName === undefined && ts.isObjectBindingPattern(parent.parent));
+  return (
+    ts.isShorthandPropertyAssignment(parent) ||
+    ts.isJsxOpeningElement(parent) ||
+    ts.isJsxSelfClosingElement(parent) ||
+    ts.isJsxClosingElement(parent) ||
+    ts.isTypeReferenceNode(parent) ||
+    ts.isExpressionWithTypeArguments(parent) ||
+    ts.isImportSpecifier(parent) ||
+    ts.isExportSpecifier(parent)
+  );
+}
+
+function collectTokens(sf: ts.SourceFile): Token[] {
+  const locals = localNames(sf);
+  const tokens: Token[] = [];
+  const visit = (node: ts.Node): void => {
+    if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
+    if (node.kind === ts.SyntaxKind.EndOfFileToken) return;
+    if (ts.isJsxText(node) && node.containsOnlyTriviaWhiteSpaces) return;
+    const children = node.getChildren(sf);
+    if (children.length > 0) {
+      for (const child of children) visit(child);
+      return;
+    }
+    const start = node.getStart(sf);
+    const exact = sf.text.slice(start, node.end);
+    if (exact === '') return;
+    const literal = LITERALS.get(node.kind);
+    let norm: Norm;
+    if (literal && !isJsxContent(node)) norm = { kind: 'fixed', text: literal };
+    else if (ts.isIdentifier(node) && locals.has(node.text) && !isFixedName(node)) norm = { kind: 'local', name: node.text };
+    else norm = { kind: 'fixed', text: exact };
+    tokens.push({ start, end: node.end, exact, norm });
+  };
+  visit(sf);
+  return tokens;
+}
+
+function isBreak(node: ts.Node): boolean {
+  return ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined);
+}
+
+function listsOf(node: ts.Node): readonly ts.Node[] | undefined {
+  if (ts.isSourceFile(node) || ts.isBlock(node) || ts.isModuleBlock(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) return node.statements;
+  if (ts.isClassLike(node) || ts.isInterfaceDeclaration(node) || ts.isTypeLiteralNode(node)) return node.members;
+  if (ts.isEnumDeclaration(node)) return node.members;
+  if (ts.isObjectLiteralExpression(node)) return node.properties;
+  if (ts.isArrayLiteralExpression(node)) return node.elements;
+  if (ts.isJsxElement(node) || ts.isJsxFragment(node)) return node.children.filter((child) => !(ts.isJsxText(child) && child.containsOnlyTriviaWhiteSpaces));
+  return undefined;
+}
+
+function firstTokenAtOrAfter(tokens: Token[], pos: number): number {
+  let low = 0;
+  let high = tokens.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if ((tokens[mid]?.start ?? Infinity) < pos) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+export function normText(tokens: Token[], start: number, end: number): string {
+  const renames = new Map<string, number>();
+  const parts: string[] = [];
+  for (let i = start; i < end; i++) {
+    const norm = tokens[i]?.norm;
+    if (!norm) continue;
+    if (norm.kind === 'fixed') {
+      parts.push(norm.text);
+      continue;
+    }
+    let index = renames.get(norm.name);
+    if (index === undefined) {
+      index = renames.size;
+      renames.set(norm.name, index);
+    }
+    parts.push(`$${index}`);
+  }
+  return parts.join('\u0001');
+}
+
+export function exactText(tokens: Token[], start: number, end: number): string {
+  return tokens
+    .slice(start, end)
+    .map((token) => token.exact)
+    .join('\u0001');
+}
+
+export function scanFile({ path, text, nextList }: { path: string; text: string; nextList: () => number }): FileScan {
+  const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
+  const tokens = collectTokens(sf);
+  const windows: Window[] = [];
+
+  const addSegment = (items: ts.Node[]): void => {
+    if (items.length === 0) return;
+    const list = nextList();
+    const starts = items.map((item) => firstTokenAtOrAfter(tokens, item.getStart(sf)));
+    const ends = items.map((item) => firstTokenAtOrAfter(tokens, item.end));
+    let last = 0;
+    for (let first = 0; first < items.length; first++) {
+      const tokenStart = starts[first] ?? 0;
+      if (last < first) last = first;
+      while (last < items.length && (ends[last] ?? 0) - tokenStart < MIN_TOKENS) last++;
+      if (last >= items.length) break;
+      const tokenEnd = ends[last] ?? 0;
+      windows.push({ list, first, last, tokenStart, tokenEnd, norm: Bun.hash(normText(tokens, tokenStart, tokenEnd)) });
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    const items = listsOf(node);
+    if (items) {
+      let segment: ts.Node[] = [];
+      for (const item of items) {
+        if (isBreak(item)) {
+          addSegment(segment);
+          segment = [];
+        } else segment.push(item);
+      }
+      addSegment(segment);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  return { path, tokens, lineStarts: sf.getLineStarts(), windows };
+}
+
+export function lineOf(scan: FileScan, pos: number): number {
+  let low = 0;
+  let high = scan.lineStarts.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if ((scan.lineStarts[mid] ?? Infinity) <= pos) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
