@@ -268,9 +268,12 @@ function runLike(root: string, target: string): Report {
   const matches: { cluster: Cluster; yours: Span[]; theirs: Span[] }[] = [];
   for (const cluster of findClusters(scans)) {
     const yours = [...new Map(cluster.places.filter(isYours).map((p) => [`${p.startLine}-${p.endLine}`, shown(p)])).values()];
-    const theirs = cluster.places.filter(isTheirs).map(span);
+    // Each place in the repo is listed once, under the biggest match that has it.
+    const theirs = cluster.places
+      .filter(isTheirs)
+      .map(span)
+      .filter((t) => !matches.some((m) => m.theirs.some((s) => overlaps(s, t))));
     if (yours.length === 0 || theirs.length === 0) continue;
-    if (matches.some((m) => theirs.every((t) => m.theirs.some((s) => overlaps(s, t))))) continue;
     matches.push({ cluster, yours, theirs });
   }
   const checkable = (scan: FileScan): boolean =>

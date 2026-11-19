@@ -13,7 +13,7 @@ The repo-wide list is for reading, not a backlog: copies get merged by the chang
 
 Agents in any repo use nicoslop this way.
 
-- After writing a function or any stretch of code over a few lines, run `nicoslop like <file>:<from>-<to>` on it and reuse or merge what it lists.
+- After writing a function or any stretch of code over a few lines, run `nicoslop like <file>:<from>-<to>` on it and reuse or merge what it lists. Check code in its file: a draft or stdin has to guess which names it doesn't declare are imports, so it can miss a copy or match one that calls something else. Include a draft's imports when you check it.
 - Before review, run `nicoslop --base origin/<base branch>`. Reuse or merge each copy the change adds, and give each copy it left alone the same edit or merge the group. Keep a copy only for a reason you write in the pull request.
 - Exit status 1 means copies to act on, 0 means none, and 2 means it could not run: read 2 as no answer, never as no copies. "Too small to compare" is also no answer. `--json` prints the same result for a script.
 - Never rename, reformat, split or move code to get out of a match.
