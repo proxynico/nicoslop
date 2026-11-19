@@ -21,7 +21,7 @@ Agents in any repo use nicoslop this way.
 ## Stack and commands
 
 - Bun and TypeScript with `strict: true`. One dependency, `typescript` 6, for its parser: TypeScript 7 no longer ships the JavaScript compiler API.
-- `bun link` in this folder puts `nicoslop` on the PATH; run it from inside any repository.
+- `bun link` in this folder puts `nicoslop` on the PATH; run it from inside any repository. To scan code you don't trust, such as a pull request's checkout, start it in a trusted folder and pass `-C <checkout>` first: Bun reads `bunfig.toml` and `.env` from the folder it starts in, and either could run the checkout's code.
 - Validate with `bun run check` (typecheck) before every commit. Prove a change to detection by running `nicoslop repo` on drift-lp and core and reading a sample of the groups it adds or loses in the code itself.
 - CI's `check` job runs a secret scan and `bun run check` on every pull request and push to `main`, and is required to merge. Pull requests merge by sudxhome's [merging.md](https://github.com/sudx-io/sudxhome/blob/main/merging.md).
 - Issues and milestones live in Linear, in the [nicoslop project](https://linear.app/sudx/project/nicoslop-cbfd5ede2f8b) of the SUDx team, never in GitHub issues. Read and file them through Linear's API with the [shared Linear key](https://github.com/sudx-io/sudxhome/blob/main/secrets.md), and put the issue ID in the branch name and pull request title. Project status and Nico's decisions stay in the Notion project record.
