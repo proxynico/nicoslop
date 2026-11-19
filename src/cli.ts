@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { type Cluster, findClusters, MIN_LINES, type Place } from './clusters';
@@ -19,7 +19,7 @@ import {
   workingTree,
 } from './git';
 import { renderPage, type RepoReport } from './page';
-import { type FileScan, lineOf, scanAll, scanWithDrafts } from './scan';
+import { type Assume, type FileScan, lineOf, scanAll, scanWithDrafts } from './scan';
 
 const USAGE = `nicoslop finds copied code in a git repository's TypeScript and JavaScript.
 
@@ -213,7 +213,7 @@ function runRepo(root: string, limit: number): Report {
 
 /** `file`, `file:12` or `file:12-40`. */
 function parseTarget(target: string): { file: string; from: number | null; to: number | null } {
-  if (target === '-' || existsSync(target)) return { file: target, from: null, to: null };
+  if (target === '-' || (existsSync(target) && statSync(target).isFile())) return { file: target, from: null, to: null };
   const match = /^(.+?):(\d+)(?:-(\d+))?$/.exec(target);
   if (!match) return { file: target, from: null, to: null };
   const from = Number(match[2]);
@@ -237,16 +237,19 @@ function runLike(root: string, target: string): Report {
   const rel = file === '-' ? null : relative(realpathSync(root), realpathSync(resolve(file)));
   const inRepo = rel !== null && tree.some((f) => f.path === rel);
   const label = inRepo ? rel : file === '-' ? '(stdin)' : file;
-  let drafts: SourceText[] = [];
+  let drafts: (SourceText & { assume: Assume })[] = [];
   const ours = new Set<string>();
   if (inRepo) ours.add(rel);
   else {
     const text = readFileSync(file === '-' ? 0 : resolve(file), 'utf8');
     const name = file === '-' ? 'stdin.tsx' : basename(file);
-    const draft = { path: `(draft)/${name}`, text };
-    const inFunction = { path: `(draft in a function)/${name}`, text: `function nicoslop$draft() {${text}\n}` };
-    const inObject = { path: `(draft in an object)/${name}`, text: `const nicoslop$draft = {${text}\n};` };
-    drafts = [draft, inFunction, inObject];
+    const wraps = [
+      { how: 'as written', text },
+      { how: 'in a function', text: `function nicoslop$draft() {${text}\n}` },
+      { how: 'in an object', text: `const nicoslop$draft = {${text}\n};` },
+    ];
+    const assumes: Assume[] = ['none', 'likely', 'all'];
+    drafts = wraps.flatMap((wrap) => assumes.map((assume) => ({ path: `(draft ${wrap.how}, ${assume} local)/${name}`, text: wrap.text, assume })));
     for (const f of drafts) ours.add(f.path);
   }
   const query = (path: string): Span => ({ path, startLine: from ?? 1, endLine: to ?? Number.MAX_SAFE_INTEGER });
@@ -259,10 +262,7 @@ function runLike(root: string, target: string): Report {
     const scan = scanOf.get(place.path);
     if (!scan || !ours.has(place.path)) return false;
     const q = query(place.path);
-    return place.tokens.some((token) => {
-      const line = lineOf(scan, token.start);
-      return line >= q.startLine && line <= q.endLine;
-    });
+    return place.tokens.some((token) => lineOf(scan, token.start) <= q.endLine && lineOf(scan, token.end - 1) >= q.startLine);
   };
   const isTheirs = (place: Place): boolean => !ours.has(place.path) || (inRepo && !isYours(place));
   const matches: { cluster: Cluster; yours: Span[]; theirs: Span[] }[] = [];

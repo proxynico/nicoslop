@@ -280,12 +280,17 @@ export function scanAll(files: readonly Source[]): FileScan[] {
 }
 
 /**
- * Scans the repo's files, then drafts of code that may not run on their own. A name a draft uses without declaring
- * it counts as local when more of the repo's files declare it as a local than import it or declare it at their top
- * level, so a fragment cut from a function still matches the function's other copies, while imports and globals
- * stay fixed.
+ * Which names a draft uses without declaring count as local: `none`; `likely`, those more of the repo's files
+ * declare as a local than import or declare at their top level; or `all`, every name any file declares as a local.
  */
-export function scanWithDrafts(files: readonly Source[], drafts: readonly Source[]): FileScan[] {
+export type Assume = 'none' | 'likely' | 'all';
+
+/**
+ * Scans the repo's files, then drafts of code that may not run on their own. A fragment cut from a function uses
+ * names it doesn't declare, and each draft says which of them count as local, so the caller can scan one draft
+ * under each choice and keep every match.
+ */
+export function scanWithDrafts(files: readonly Source[], drafts: readonly (Source & { assume: Assume })[]): FileScan[] {
   let list = 0;
   const nextList = (): number => list++;
   const scans = files.map(({ path, text }) => scanFile({ path, text, nextList, assumed: new Set() }));
@@ -296,6 +301,11 @@ export function scanWithDrafts(files: readonly Source[], drafts: readonly Source
     return counts;
   };
   const top = count((scan) => scan.topLevel);
-  const assumed = new Set([...count((scan) => scan.locals)].filter(([name, n]) => n > (top.get(name) ?? 0)).map(([name]) => name));
-  return [...scans, ...drafts.map(({ path, text }) => scanFile({ path, text, nextList, assumed }))];
+  const locals = count((scan) => scan.locals);
+  const assumed: Record<Assume, ReadonlySet<string>> = {
+    none: new Set(),
+    likely: new Set([...locals].filter(([name, n]) => n > (top.get(name) ?? 0)).map(([name]) => name)),
+    all: new Set(locals.keys()),
+  };
+  return [...scans, ...drafts.map(({ path, text, assume }) => scanFile({ path, text, nextList, assumed: assumed[assume] }))];
 }
