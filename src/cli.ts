@@ -265,7 +265,7 @@ function runLike(root: string, target: string): Report {
   type Reach = { path: string; start: number; end: number };
   const reach = (p: Place): Reach => ({ path: p.path, start: p.tokens[0]?.start ?? 0, end: p.tokens.at(-1)?.end ?? 0 });
   const matches: { cluster: Cluster; yours: Span[]; theirs: Span[]; reaches: Reach[] }[] = [];
-  for (const cluster of findClusters(scans)) {
+  for (const cluster of findClusters(scans, { keepCovered: true })) {
     const yours = [...new Map(cluster.places.filter(isYours).map((p) => [`${p.startLine}-${p.endLine}`, shown(p)])).values()];
     const places = cluster.places.filter(isTheirs);
     if (yours.length === 0 || places.length === 0) continue;
