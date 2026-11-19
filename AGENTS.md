@@ -52,7 +52,7 @@ No credentials, no environment variables, no deployment target, no Preview. Prod
 
 Rules for the automated reviewers, Codex and nicoreview. Their source is `rules/` in `proxynico/nicoreview`, and nicoreview's rules sync writes this section. When a task covers changing them, edit them there rather than here, so every repo stays in step.
 
-Flag only problems that would give a user a wrong answer, lose or corrupt data, reach the wrong environment, leak a secret, let someone read or change data they shouldn't, or let a broken change look healthy. For each finding, show the input or path in this PR that triggers it.
+Flag only problems that would give a user a wrong answer, lose or corrupt data, reach the wrong environment, leak a secret, let someone read or change data they shouldn't, let a broken change look healthy, or leave code copied as Flag 12 describes. For each finding, show the input or path in this PR that triggers it.
 
 ### Flag
 
@@ -67,15 +67,16 @@ Flag only problems that would give a user a wrong answer, lose or corrupt data, 
 9. **Numbers that disagree on screen.** A total that doesn't equal its parts, the same figure rounded two ways, a label that shows a different number from the one saved, or a sum across groups that don't match.
 10. **Shared feed changes.** A change to a published field, ID format, or feed shape that doesn't update its readers, the schema version, or the contract doc. Internal renames are fine.
 11. **Docs and agent instructions.** In docs, skills, plans, and AGENTS.md, flag only an instruction that would write to production without approval, expose a secret, delete data, or run a command that fails.
+12. **Copied code.** A copy of five or more lines that this PR creates, of code the repo already has or of another stretch the PR adds, where one shared piece would do; and a fix this PR makes to one copy that the copies it leaves alone need too. Name every copy, and give the merge or the missing edit as the fix. Tests, generated code, code in another repository, and screens that differ only in their text can stay copied.
 
 ### Do not flag
 
 Formatting and lint belong to CI.
 
-1. Splitting or refactoring: large functions or modules, extracting helpers, reuse, renames.
+1. Splitting or refactoring: large functions or modules, extracting helpers, renames. Copied code is Flag 12, not a refactor.
 2. Doc wording: consistency between docs, dates, provenance, scoping a claim, headings, glossary terms, examples.
 3. Plans, history, learnings, research notes, and changelogs. They are records; an executed plan can't be changed.
-4. Code this PR didn't change, or moved unchanged. Mention it once as a follow-up at most.
+4. Code this PR didn't change, or moved unchanged, except a copy of code this PR edits (Flag 12). Mention it once as a follow-up at most.
 5. Cases that can't happen given the callers and today's data. If you can't name a path that reaches the case, don't raise it.
 6. Anything the repo's AGENTS.md or SPEC.md already decides.
 7. CI and workflow hardening beyond the repo's standard, such as pinning action versions or workflow permissions.
