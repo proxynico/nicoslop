@@ -262,16 +262,20 @@ function runLike(root: string, target: string): Report {
     return place.tokens.some((token) => lineOf(scan, token.start) <= q.endLine && lineOf(scan, token.end - 1) >= q.startLine);
   };
   const isTheirs = (place: Place): boolean => !ours.has(place.path) || (inRepo && !isYours(place));
-  const matches: { cluster: Cluster; yours: Span[]; theirs: Span[] }[] = [];
+  type Reach = { path: string; start: number; end: number };
+  const reach = (p: Place): Reach => ({ path: p.path, start: p.tokens[0]?.start ?? 0, end: p.tokens.at(-1)?.end ?? 0 });
+  const matches: { cluster: Cluster; yours: Span[]; theirs: Span[]; reaches: Reach[] }[] = [];
   for (const cluster of findClusters(scans)) {
     const yours = [...new Map(cluster.places.filter(isYours).map((p) => [`${p.startLine}-${p.endLine}`, shown(p)])).values()];
-    const theirs = cluster.places.filter(isTheirs).map(span);
-    if (yours.length === 0 || theirs.length === 0) continue;
-    // The readings of a draft can find a match again, or a piece of a bigger one. A match that says nothing
-    // new, every line of yours and of the repo already inside an earlier match, is left out.
+    const places = cluster.places.filter(isTheirs);
+    if (yours.length === 0 || places.length === 0) continue;
+    // The readings of a draft can find a match again, or a piece of a bigger one. A match is left out only when
+    // an earlier one already has every line of yours and the very same code of every repo place.
+    const reaches = places.map(reach);
     const inside = (p: Span, list: Span[]): boolean => list.some((q) => q.path === p.path && q.startLine <= p.startLine && p.endLine <= q.endLine);
-    if (matches.some((m) => yours.every((p) => inside(p, m.yours)) && theirs.every((p) => inside(p, m.theirs)))) continue;
-    matches.push({ cluster, yours, theirs });
+    const within = (r: Reach, list: Reach[]): boolean => list.some((q) => q.path === r.path && q.start <= r.start && r.end <= q.end);
+    if (matches.some((m) => yours.every((p) => inside(p, m.yours)) && reaches.every((r) => within(r, m.reaches)))) continue;
+    matches.push({ cluster, yours, theirs: places.map(span), reaches });
   }
   const checkable = (scan: FileScan): boolean =>
     ours.has(scan.path) &&
