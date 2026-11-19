@@ -222,11 +222,6 @@ function parseTarget(target: string): { file: string; from: number | null; to: n
   return { file: match[1] ?? target, from, to };
 }
 
-/** At least half of `span`'s lines lie inside one of `shown`. */
-function covered(span: Span, shown: readonly Span[]): boolean {
-  const lines = span.endLine - span.startLine + 1;
-  return shown.some((s) => s.path === span.path && (Math.min(s.endLine, span.endLine) - Math.max(s.startLine, span.startLine) + 1) * 2 >= lines);
-}
 
 /**
  * Code in the repo that a file, a range of its lines, or a draft repeats. A draft is scanned as written, inside a
@@ -270,12 +265,12 @@ function runLike(root: string, target: string): Report {
   const matches: { cluster: Cluster; yours: Span[]; theirs: Span[] }[] = [];
   for (const cluster of findClusters(scans)) {
     const yours = [...new Map(cluster.places.filter(isYours).map((p) => [`${p.startLine}-${p.endLine}`, shown(p)])).values()];
-    // A match for lines already shown lists only the repo places not shown yet, so one place appears once;
-    // a match for other lines of yours lists all of its places.
-    const all = cluster.places.filter(isTheirs).map(span);
-    const seen = yours.every((y) => covered(y, matches.flatMap((m) => m.yours)));
-    const theirs = seen ? all.filter((t) => !covered(t, matches.flatMap((m) => m.theirs))) : all;
+    const theirs = cluster.places.filter(isTheirs).map(span);
     if (yours.length === 0 || theirs.length === 0) continue;
+    // The readings of a draft can find a match again, or a piece of a bigger one. A match that says nothing
+    // new, every line of yours and of the repo already inside an earlier match, is left out.
+    const inside = (p: Span, list: Span[]): boolean => list.some((q) => q.path === p.path && q.startLine <= p.startLine && p.endLine <= q.endLine);
+    if (matches.some((m) => yours.every((p) => inside(p, m.yours)) && theirs.every((p) => inside(p, m.theirs)))) continue;
     matches.push({ cluster, yours, theirs });
   }
   const checkable = (scan: FileScan): boolean =>
