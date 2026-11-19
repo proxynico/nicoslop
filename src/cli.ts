@@ -38,6 +38,9 @@ const USAGE = `nicoslop finds copied code in a git repository's TypeScript and J
                             default branch (default: this repo)
 
   --json                    print the check, like or repo result as JSON
+  -C <dir>                  first, before the command: run as if started in
+                            <dir>. Bun reads bunfig.toml and .env from where it
+                            starts, so start it elsewhere for code you don't trust
 
 An exact copy is the same code. A renamed copy is the same code with
 different local names or values. The check and like exit with 1 when they
@@ -335,7 +338,14 @@ function print(report: Report, json: boolean): void {
 }
 
 function main(): void {
-  const command = parseArgs(Bun.argv.slice(2));
+  const args = Bun.argv.slice(2);
+  if (args[0] === '-C') {
+    const dir = args[1];
+    if (dir === undefined) throw new Error('-C needs a directory');
+    process.chdir(dir);
+    args.splice(0, 2);
+  }
+  const command = parseArgs(args);
   switch (command.kind) {
     case 'help':
       console.log(USAGE);
