@@ -2,7 +2,7 @@ import ts from 'typescript';
 
 export const MIN_TOKENS = 60;
 
-type Token = { start: number; end: number; exact: string; norm: Norm };
+export type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean };
 type Norm = { kind: 'fixed'; text: string } | { kind: 'local'; name: string };
 
 export type Window = {
@@ -123,6 +123,14 @@ function isFixedName(id: ts.Identifier): boolean {
   );
 }
 
+const DATA_KEYWORDS = new Set([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword]);
+
+/** Names and keywords; a stretch with none of them is plain data, such as a table of strings. */
+function isCode(node: ts.Node): boolean {
+  if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return true;
+  return node.kind >= ts.SyntaxKind.FirstKeyword && node.kind <= ts.SyntaxKind.LastKeyword && !DATA_KEYWORDS.has(node.kind);
+}
+
 function collectTokens(sf: ts.SourceFile): Token[] {
   const locals = localNames(sf);
   const tokens: Token[] = [];
@@ -143,7 +151,7 @@ function collectTokens(sf: ts.SourceFile): Token[] {
     if (literal && !isJsxContent(node)) norm = { kind: 'fixed', text: literal };
     else if (ts.isIdentifier(node) && locals.has(node.text) && !isFixedName(node)) norm = { kind: 'local', name: node.text };
     else norm = { kind: 'fixed', text: exact };
-    tokens.push({ start, end: node.end, exact, norm });
+    tokens.push({ start, end: node.end, exact, norm, isCode: isCode(node) });
   };
   visit(sf);
   return tokens;
@@ -205,6 +213,8 @@ export function scanFile({ path, text, nextList }: { path: string; text: string;
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
   const tokens = collectTokens(sf);
   const windows: Window[] = [];
+  const codeBefore = [0];
+  for (const token of tokens) codeBefore.push((codeBefore.at(-1) ?? 0) + (token.isCode ? 1 : 0));
 
   const addSegment = (items: ts.Node[]): void => {
     if (items.length === 0) return;
@@ -218,6 +228,7 @@ export function scanFile({ path, text, nextList }: { path: string; text: string;
       while (last < items.length && (ends[last] ?? 0) - tokenStart < MIN_TOKENS) last++;
       if (last >= items.length) break;
       const tokenEnd = ends[last] ?? 0;
+      if ((codeBefore[tokenEnd] ?? 0) === (codeBefore[tokenStart] ?? 0)) continue;
       windows.push({ list, first, last, tokenStart, tokenEnd, norm: Bun.hash(normText(tokens, tokenStart, tokenEnd)) });
     }
   };
@@ -250,4 +261,11 @@ export function lineOf(scan: FileScan, pos: number): number {
     else high = mid;
   }
   return low;
+}
+
+/** Scans every file, numbering lists across the whole set so windows from different files never share a list. */
+export function scanAll(files: readonly { path: string; text: string }[]): FileScan[] {
+  let list = 0;
+  const nextList = (): number => list++;
+  return files.map(({ path, text }) => scanFile({ path, text, nextList }));
 }

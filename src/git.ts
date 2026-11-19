@@ -1,67 +1,168 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 const SOURCE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const SKIPPED = /(\.d\.[cm]?ts|\.min\.js)$|(^|\/)(_generated|node_modules)\//;
 const TESTS = /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
 const GENERATED = /@generated|auto-?generated|do not edit/i;
 const MAX_BYTES = 1_000_000;
 
-export type AddedLines = { kind: 'all' } | { kind: 'ranges'; ranges: [number, number][] };
+export type SourceText = { path: string; text: string };
 
-export function git(root: string, args: string[]): string {
-  const result = Bun.spawnSync(['git', '-c', 'core.quotePath=false', ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' });
+export type Hunk = { oldStart: number; oldCount: number; newStart: number; newCount: number };
+
+/** One file the change adds or edits. `oldPath` is null for a file the merge base doesn't have. */
+export type FileChange = { oldPath: string | null; newPath: string; hunks: Hunk[] };
+
+export function git(root: string, args: string[], stdin?: string): Buffer {
+  const result = Bun.spawnSync(['git', '-c', 'core.quotePath=false', ...args], {
+    cwd: root,
+    stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
   if (result.exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr.toString().trim()}`);
-  return result.stdout.toString();
+  return result.stdout;
 }
 
-export function repoRoot(): string {
-  return git(process.cwd(), ['rev-parse', '--show-toplevel']).trim();
+function gitText(root: string, args: string[]): string {
+  return git(root, args).toString();
 }
 
-export function sourceFiles(root: string): string[] {
-  const listed = git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']).split('\0');
-  return [...new Set(listed)].filter((path) => SOURCE.test(path) && !SKIPPED.test(path) && !TESTS.test(path)).sort();
+export function repoRoot(dir: string): string {
+  return gitText(dir, ['rev-parse', '--show-toplevel']).trim();
 }
 
-export function isScannable(text: string): boolean {
+function isSource(path: string): boolean {
+  return SOURCE.test(path) && !SKIPPED.test(path) && !TESTS.test(path);
+}
+
+function isScannable(text: string): boolean {
   return text.length <= MAX_BYTES && !GENERATED.test(text.slice(0, 1000));
+}
+
+/** Source files in the working tree, tracked or untracked but not ignored. */
+export function workingTree(root: string): SourceText[] {
+  const listed = gitText(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']).split('\0');
+  const files: SourceText[] = [];
+  for (const path of [...new Set(listed)].filter(isSource).sort()) {
+    let text: string;
+    try {
+      text = readFileSync(join(root, path), 'utf8');
+    } catch {
+      continue;
+    }
+    if (isScannable(text)) files.push({ path, text });
+  }
+  return files;
+}
+
+/** Source files as committed at `rev`. */
+export function treeAt(root: string, rev: string): SourceText[] {
+  const paths = gitText(root, ['ls-tree', '-r', '-z', '--name-only', rev]).split('\0').filter(isSource).sort();
+  if (paths.length === 0) return [];
+  const out = git(root, ['cat-file', '--batch'], paths.map((path) => `${rev}:${path}\n`).join(''));
+  const files: SourceText[] = [];
+  let offset = 0;
+  for (const path of paths) {
+    const headerEnd = out.indexOf(0x0a, offset);
+    const header = out.subarray(offset, headerEnd).toString();
+    const size = Number(header.split(' ')[2]);
+    if (!header.includes(' blob ') || !Number.isFinite(size)) throw new Error(`git cat-file: unexpected header for ${path}: ${header}`);
+    const text = out.subarray(headerEnd + 1, headerEnd + 1 + size).toString('utf8');
+    offset = headerEnd + 1 + size + 1;
+    if (isScannable(text)) files.push({ path, text });
+  }
+  return files;
 }
 
 export function defaultBase(root: string): string {
   try {
-    return git(root, ['rev-parse', '--abbrev-ref', 'origin/HEAD']).trim();
+    return gitText(root, ['rev-parse', '--abbrev-ref', 'origin/HEAD']).trim();
   } catch {
     return 'main';
   }
 }
 
-/** Lines the working tree adds since the merge base with `base`, including uncommitted and untracked files. */
-export function addedLines(root: string, base: string): Map<string, AddedLines> {
-  const mergeBase = git(root, ['merge-base', 'HEAD', base]).trim();
-  const added = new Map<string, AddedLines>();
-  let current: [number, number][] | undefined;
-  for (const line of git(root, ['diff', '--no-color', '--no-ext-diff', '--unified=0', '--diff-filter=AMR', mergeBase]).split('\n')) {
-    if (line.startsWith('+++ ')) {
-      const path = line.slice(4);
-      current = undefined;
-      if (path.startsWith('b/')) {
-        current = [];
-        added.set(path.slice(2), { kind: 'ranges', ranges: current });
-      }
-      continue;
-    }
-    const hunk = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (!hunk || !current) continue;
-    const start = Number(hunk[1]);
-    const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
-    if (count > 0) current.push([start, start + count - 1]);
-  }
-  for (const path of git(root, ['ls-files', '-z', '--others', '--exclude-standard']).split('\0')) {
-    if (path !== '') added.set(path, { kind: 'all' });
-  }
-  return added;
+export function mergeBase(root: string, base: string): string {
+  return gitText(root, ['merge-base', 'HEAD', base]).trim();
 }
 
-export function touches(added: AddedLines | undefined, startLine: number, endLine: number): boolean {
-  if (!added) return false;
-  if (added.kind === 'all') return true;
-  return added.ranges.some(([start, end]) => start <= endLine && end >= startLine);
+export function revParse(root: string, rev: string): string {
+  return gitText(root, ['rev-parse', rev]).trim();
+}
+
+/** What the working tree changes since `since`, uncommitted and untracked files included. */
+export function changesSince(root: string, since: string): FileChange[] {
+  const changes: FileChange[] = [];
+  let current: FileChange | undefined;
+  let oldPath: string | null = null;
+  for (const line of gitText(root, ['diff', '--no-color', '--no-ext-diff', '--unified=0', '--find-renames', '--diff-filter=AMR', since]).split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      current = undefined;
+      oldPath = null;
+    } else if (line.startsWith('--- ')) {
+      oldPath = line.startsWith('--- a/') ? line.slice(6) : null;
+    } else if (line.startsWith('+++ b/')) {
+      current = { oldPath, newPath: line.slice(6), hunks: [] };
+      changes.push(current);
+    } else if (current) {
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (hunk) {
+        current.hunks.push({
+          oldStart: Number(hunk[1]),
+          oldCount: hunk[2] === undefined ? 1 : Number(hunk[2]),
+          newStart: Number(hunk[3]),
+          newCount: hunk[4] === undefined ? 1 : Number(hunk[4]),
+        });
+      }
+    }
+  }
+  for (const path of gitText(root, ['ls-files', '-z', '--others', '--exclude-standard']).split('\0')) {
+    if (path !== '') changes.push({ oldPath: null, newPath: path, hunks: [] });
+  }
+  return changes;
+}
+
+/** True when the change added at least half the lines in `startLine..endLine` of the new file: a pasted copy, not an edit to an old one. */
+export function mostlyAdded(change: FileChange | undefined, startLine: number, endLine: number): boolean {
+  if (!change) return false;
+  if (change.oldPath === null) return true;
+  let added = 0;
+  for (const h of change.hunks) {
+    if (h.newCount === 0) continue;
+    added += Math.max(0, Math.min(endLine, h.newStart + h.newCount - 1) - Math.max(startLine, h.newStart) + 1);
+  }
+  return added * 2 >= endLine - startLine + 1;
+}
+
+/** True when the change removes, rewrites, or inserts lines inside `startLine..endLine` of the old file. */
+export function editsWithin(change: FileChange | undefined, startLine: number, endLine: number): boolean {
+  if (!change) return false;
+  return change.hunks.some((h) =>
+    h.oldCount > 0 ? h.oldStart <= endLine && h.oldStart + h.oldCount - 1 >= startLine : h.oldStart >= startLine && h.oldStart < endLine,
+  );
+}
+
+/** Where an old line sits in the new file, when the change leaves that line alone. */
+export function newLineOf(change: FileChange | undefined, oldLine: number): number {
+  if (!change) return oldLine;
+  let shift = 0;
+  for (const h of change.hunks) {
+    const before = h.oldCount > 0 ? h.oldStart + h.oldCount - 1 < oldLine : h.oldStart < oldLine;
+    if (before) shift += h.newCount - h.oldCount;
+  }
+  return oldLine + shift;
+}
+
+/** The repository's GitHub web address, when its origin is on GitHub. */
+export function githubUrl(root: string): string | null {
+  let remote: string;
+  try {
+    remote = gitText(root, ['remote', 'get-url', 'origin']).trim();
+  } catch {
+    return null;
+  }
+  const match = /github\.com[:/]([^/]+)\/(.+?)(\.git)?$/.exec(remote);
+  return match ? `https://github.com/${match[1]}/${match[2]}` : null;
 }
