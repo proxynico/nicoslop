@@ -1,6 +1,12 @@
 # nicoslop
 
-Finds copied code in a git repository's TypeScript and JavaScript. `nicoslop` lists the copies the current change adds, each with the existing code it repeats, so an agent can reuse or merge it before review. `nicoslop repo` lists the worst copy groups in a whole repository, for reading.
+Finds copied code in a git repository's TypeScript and JavaScript.
+
+- `nicoslop` checks the current change: the copies it adds, each with the existing code it repeats, and the copy groups it edits in only some places, each with the copies it left alone. An agent reuses, merges, or updates them before review.
+- `nicoslop repo` lists the worst copy groups in the working tree, for reading.
+- `nicoslop page <repo>...` writes one HTML page of every copy group on each repo's default branch, with the parts that differ between copies highlighted and each copy linked to its lines on GitHub.
+
+The repo-wide list is for reading, not a backlog: copies get merged by the change that touches them.
 
 ## Stack and commands
 
@@ -10,7 +16,7 @@ Finds copied code in a git repository's TypeScript and JavaScript. `nicoslop` li
 
 ## How it matches
 
-- Every list in the syntax tree, such as statements, class members, object properties, array elements, and JSX children, is cut into windows of at least 60 tokens; imports and re-exports split a list.
+- Every list in the syntax tree, such as statements, class members, object properties, array elements, and JSX children, is cut into windows of at least 60 tokens; imports and re-exports split a list. A window with no names or keywords is plain data, such as a table of strings, and is skipped.
 - Two windows match when their tokens match after local names (parameters and variables declared inside functions) and values (strings, numbers, regular expressions) are replaced by placeholders. Property names, object keys, JSX tags, types, imports, and top-level names stay fixed, because changing them changes what the code calls or produces. A shorthand key such as `{ rateRows }` is a key, so renaming it is not a renamed copy.
 - On-screen JSX text and JSX attribute strings stay fixed, because two screens that differ only in labels or classes are not copies.
 - Overlapping matching windows join into one stretch per copy, and a group whose every copy a bigger group already covers by at least half is dropped. A group is reported when it spans at least 5 lines.
@@ -20,7 +26,10 @@ Finds copied code in a git repository's TypeScript and JavaScript. `nicoslop` li
 
 - Files come from `git ls-files` plus untracked files that `.gitignore` allows. Declaration files, minified files, `_generated/` and `node_modules/` folders, files over 1 MB, and files with a generated-code banner in their first 1,000 characters are skipped.
 - Tests are skipped (`*.test.*`, `*.spec.*`, `test/`, `tests/`, `__tests__/`, `e2e/`): repeated test cases are deliberate and drowned out every real copy.
-- Diff mode compares the working tree, uncommitted and untracked files included, with its merge base on `--base`, by default the remote's default branch (`origin/HEAD`), then `main`. It reports a group when any copy touches an added line.
+- The change check compares the working tree, uncommitted and untracked files included, with its merge base on `--base`, by default the remote's default branch (`origin/HEAD`), then `main`.
+  - A copy is new when the change added at least half its lines; an edit inside an old copy is not a new copy.
+  - Copy groups edited in only some places are found in the merge base's code, because an edited copy no longer matches the others. Untouched copies' lines are shifted to where they sit after the change.
+- The page reads each repo's committed default branch through `origin/HEAD`, never its working tree, so its GitHub links point at the exact lines. Run `git fetch` in each repo first, or the page shows a stale branch. It writes to `$TMPDIR/nicoslop/nicoslop-copies.html` unless `--out` says otherwise; upload it with Nico's file-upload under that same name, so its link stays the same.
 
 ## Environment and deployment
 

@@ -1,10 +1,10 @@
-import { exactText, type FileScan, lineOf } from './scan';
+import { exactText, type FileScan, lineOf, type Token } from './scan';
 
 export const MIN_LINES = 5;
 
 type Occ = { file: number; list: number; first: number; last: number; tokenStart: number; tokenEnd: number };
 
-export type Place = { path: string; startLine: number; endLine: number };
+export type Place = { path: string; startLine: number; endLine: number; tokens: readonly Token[] };
 export type Cluster = { kind: 'exact' | 'renamed'; tokens: number; lines: number; mass: number; places: Place[] };
 
 /** Windows with the same normalized code, at most one per stretch of a list. */
@@ -88,7 +88,12 @@ function dropCovered(clusters: Occ[][]): Occ[][] {
 function place(scan: FileScan, occ: Occ): Place {
   const first = scan.tokens[occ.tokenStart];
   const last = scan.tokens[occ.tokenEnd - 1];
-  return { path: scan.path, startLine: lineOf(scan, first?.start ?? 0), endLine: lineOf(scan, (last?.end ?? 1) - 1) };
+  return {
+    path: scan.path,
+    startLine: lineOf(scan, first?.start ?? 0),
+    endLine: lineOf(scan, (last?.end ?? 1) - 1),
+    tokens: scan.tokens.slice(occ.tokenStart, occ.tokenEnd),
+  };
 }
 
 export function findClusters(scans: FileScan[]): Cluster[] {
