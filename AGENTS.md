@@ -47,3 +47,41 @@ Agents in any repo use nicoslop this way.
 ## Environment and deployment
 
 No credentials, no environment variables, no deployment target, no Preview. Production gates: none; this is a local tool. Each machine runs its own checkout through `bun link`, so a merge reaches a machine when its checkout pulls `main`.
+
+## Code Review Rules
+
+Rules for the automated reviewers, Codex and nicoreview. Their source is `rules/` in `proxynico/nicoreview`, and nicoreview's rules sync writes this section. When a task covers changing them, edit them there rather than here, so every repo stays in step.
+
+Flag only problems that would give a user a wrong answer, lose or corrupt data, reach the wrong environment, leak a secret, let someone read or change data they shouldn't, or let a broken change look healthy. For each finding, show the input or path in this PR that triggers it.
+
+### Flag
+
+1. **Missing data shown as real.** Code that turns missing, unavailable, or partial data into a zero, a total, "complete", or a success, or that writes from input it knows is incomplete. The safe path is to keep the value unknown, show it as missing, or stop.
+2. **Wrong database or environment.** A script, command, CI step, or setup instruction that can write to production by default, takes its target from an environment file the operator didn't choose, or gets past a production check or approval. A development-only script with a working guard is fine.
+3. **Writes that repeat, half-finish, or race.** A write that a retry or second run would duplicate, related writes that must land together but are split, or concurrent runs that can overwrite newer data. The fix is an idempotency key, one transaction or mutation, or a serialized job. A single attended run with a documented re-run is fine.
+4. **Secret values exposed.** A secret that would be printed, logged, committed, put in a URL or command argument, or saved to a file others can read. Don't flag where a secret is stored, how strong it is, or how it rotates.
+5. **Missing access checks.** A public function, page, API route, or feed that reads or writes data without the access check the rest of the repo uses for the same kind of call, or with a weaker one, such as a shared read password where the rest of the repo requires a named sign-in or permission for that data. Where the repo's other public ones of the same kind carry no check, a new one serving the same kind of data needs none. Internal functions that only the backend or an admin command line can call need none; check what calls them instead.
+6. **Checks that pass without checking.** A test, verifier, release check, or script that reports success, exits 0, or says "ready" when it couldn't read what it checks, and an assertion that can never fail.
+7. **Errors hidden or mislabeled.** A catch that hides a failure, an error reported as a different cause, and a rejected promise nobody handles.
+8. **Week, date, and year mistakes.** ISO week and year errors (week 53, weeks keyed without the year, the year-end crossover), Hong Kong versus UTC day boundaries, and day/month order in parsed dates.
+9. **Numbers that disagree on screen.** A total that doesn't equal its parts, the same figure rounded two ways, a label that shows a different number from the one saved, or a sum across groups that don't match.
+10. **Shared feed changes.** A change to a published field, ID format, or feed shape that doesn't update its readers, the schema version, or the contract doc. Internal renames are fine.
+11. **Docs and agent instructions.** In docs, skills, plans, and AGENTS.md, flag only an instruction that would write to production without approval, expose a secret, delete data, or run a command that fails.
+
+### Do not flag
+
+Formatting and lint belong to CI.
+
+1. Splitting or refactoring: large functions or modules, extracting helpers, reuse, renames.
+2. Doc wording: consistency between docs, dates, provenance, scoping a claim, headings, glossary terms, examples.
+3. Plans, history, learnings, research notes, and changelogs. They are records; an executed plan can't be changed.
+4. Code this PR didn't change, or moved unchanged. Mention it once as a follow-up at most.
+5. Cases that can't happen given the callers and today's data. If you can't name a path that reaches the case, don't raise it.
+6. Anything the repo's AGENTS.md or SPEC.md already decides.
+7. CI and workflow hardening beyond the repo's standard, such as pinning action versions or workflow permissions.
+8. Performance at today's data size (a few hundred rows, a handful of users), unless it can hit a hard limit such as a Convex read cap or a timeout.
+9. Type tidiness, such as narrowing `any` or `unknown` or adding shared types, when no wrong value can get through.
+10. New or stronger tests outside money and rate math, feeds other apps read, sign-in and access, and data imports and writes. Never ask for tests of wording, layout, styling, docs, or tooling.
+11. UI polish such as hover, focus rings, plurals, and transitions, unless it hides data or blocks a task.
+12. Formatting and lint, such as markdown language tags, unique headings, or trailing commas.
+13. The leak-scan step's commit range (the commits the event adds) and its handling of merge commits, while they match the standard for SUDx projects in `sudx-io/sudxhome`'s AGENTS.md. Do flag a change that makes the step scan fewer commits, skip merge-commit diffs, or pass without scanning.
