@@ -16,6 +16,10 @@ export type Window = {
 
 export type FileScan = {
   path: string;
+  /** Names declared inside functions and blocks, which a renamed copy may rename. */
+  locals: ReadonlySet<string>;
+  /** Names the file imports or declares at its top level. */
+  topLevel: ReadonlySet<string>;
   tokens: Token[];
   lineStarts: readonly number[];
   windows: Window[];
@@ -60,8 +64,11 @@ function isTopLevel(node: ts.Node): boolean {
   return parent !== undefined && ts.isSourceFile(parent);
 }
 
-/** Names declared inside functions and blocks, which a copy can rename without changing behavior. */
-function localNames(sf: ts.SourceFile): Set<string> {
+/**
+ * Names declared inside functions and blocks, which a copy can rename without changing behavior, plus `assumed`
+ * names the file uses without declaring them at its top level.
+ */
+function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): { locals: Set<string>; topLevel: Set<string> } {
   const topLevel = new Set<string>();
   const declared: string[] = [];
   const visit = (node: ts.Node): void => {
@@ -89,7 +96,7 @@ function localNames(sf: ts.SourceFile): Set<string> {
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return new Set(declared.filter((name) => !topLevel.has(name)));
+  return { locals: new Set([...declared, ...assumed].filter((name) => !topLevel.has(name))), topLevel };
 }
 
 /** True when the identifier names a property, key, tag, or type, which stays fixed across a renamed copy. */
@@ -131,8 +138,7 @@ function isCode(node: ts.Node): boolean {
   return node.kind >= ts.SyntaxKind.FirstKeyword && node.kind <= ts.SyntaxKind.LastKeyword && !DATA_KEYWORDS.has(node.kind);
 }
 
-function collectTokens(sf: ts.SourceFile): Token[] {
-  const locals = localNames(sf);
+function collectTokens(sf: ts.SourceFile, locals: ReadonlySet<string>): Token[] {
   const tokens: Token[] = [];
   const visit = (node: ts.Node): void => {
     if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
@@ -209,9 +215,12 @@ export function exactText(tokens: Token[], start: number, end: number): string {
     .join('\u0001');
 }
 
-export function scanFile({ path, text, nextList }: { path: string; text: string; nextList: () => number }): FileScan {
+type ScanInput = { path: string; text: string; nextList: () => number; assumed: ReadonlySet<string> };
+
+export function scanFile({ path, text, nextList, assumed }: ScanInput): FileScan {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
-  const tokens = collectTokens(sf);
+  const { locals, topLevel } = declaredNames(sf, assumed);
+  const tokens = collectTokens(sf, locals);
   const windows: Window[] = [];
   const codeBefore = [0];
   for (const token of tokens) codeBefore.push((codeBefore.at(-1) ?? 0) + (token.isCode ? 1 : 0));
@@ -249,7 +258,7 @@ export function scanFile({ path, text, nextList }: { path: string; text: string;
   };
   visit(sf);
 
-  return { path, tokens, lineStarts: sf.getLineStarts(), windows };
+  return { path, locals, topLevel, tokens, lineStarts: sf.getLineStarts(), windows };
 }
 
 export function lineOf(scan: FileScan, pos: number): number {
@@ -263,9 +272,40 @@ export function lineOf(scan: FileScan, pos: number): number {
   return low;
 }
 
+type Source = { path: string; text: string };
+
 /** Scans every file, numbering lists across the whole set so windows from different files never share a list. */
-export function scanAll(files: readonly { path: string; text: string }[]): FileScan[] {
+export function scanAll(files: readonly Source[]): FileScan[] {
+  return scanWithDrafts(files, []);
+}
+
+/**
+ * Which names a draft uses without declaring count as local: `none`; `likely`, those more of the repo's files
+ * declare as a local than import or declare at their top level; or `all`, every name any file declares as a local.
+ */
+export type Assume = 'none' | 'likely' | 'all';
+
+/**
+ * Scans the repo's files, then drafts of code that may not run on their own. A fragment cut from a function uses
+ * names it doesn't declare, and each draft says which of them count as local, so the caller can scan one draft
+ * under each choice and keep every match.
+ */
+export function scanWithDrafts(files: readonly Source[], drafts: readonly (Source & { assume: Assume })[]): FileScan[] {
   let list = 0;
   const nextList = (): number => list++;
-  return files.map(({ path, text }) => scanFile({ path, text, nextList }));
+  const scans = files.map(({ path, text }) => scanFile({ path, text, nextList, assumed: new Set() }));
+  if (drafts.length === 0) return scans;
+  const count = (names: (scan: FileScan) => ReadonlySet<string>): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const scan of scans) for (const name of names(scan)) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return counts;
+  };
+  const top = count((scan) => scan.topLevel);
+  const locals = count((scan) => scan.locals);
+  const assumed: Record<Assume, ReadonlySet<string>> = {
+    none: new Set(),
+    likely: new Set([...locals].filter(([name, n]) => n > (top.get(name) ?? 0)).map(([name]) => name)),
+    all: new Set(locals.keys()),
+  };
+  return [...scans, ...drafts.map(({ path, text, assume }) => scanFile({ path, text, nextList, assumed: assumed[assume] }))];
 }

@@ -96,9 +96,14 @@ function place(scan: FileScan, occ: Occ): Place {
   };
 }
 
-export function findClusters(scans: FileScan[]): Cluster[] {
+/**
+ * Copy groups, biggest first. `keepCovered` keeps a group even when a bigger one already covers each of its copies
+ * by half, for a caller that looks at only some lines and would otherwise lose the group that holds them.
+ */
+export function findClusters(scans: FileScan[], { keepCovered = false } = {}): Cluster[] {
   const clusters: Cluster[] = [];
-  for (const occs of dropCovered(mergeRuns(matchingWindows(scans)))) {
+  const runs = mergeRuns(matchingWindows(scans));
+  for (const occs of keepCovered ? [...runs].sort((a, b) => mass(b) - mass(a)) : dropCovered(runs)) {
     const located = occs.flatMap((occ) => {
       const scan = scans[occ.file];
       return scan ? [{ scan, occ }] : [];
