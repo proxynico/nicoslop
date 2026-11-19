@@ -76,11 +76,21 @@ export function treeAt(root: string, rev: string): SourceText[] {
   return files;
 }
 
+/** The remote's default branch, or the first common default-branch name that exists, since a clone can lack `origin/HEAD`. */
 export function defaultBase(root: string): string {
   try {
     return gitText(root, ['rev-parse', '--abbrev-ref', 'origin/HEAD']).trim();
   } catch {
-    return 'main';
+    const found = ['origin/main', 'origin/master', 'main', 'master'].find((ref) => {
+      try {
+        gitText(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (found) return found;
+    throw new Error('no default branch found: pass --base <ref>');
   }
 }
 
