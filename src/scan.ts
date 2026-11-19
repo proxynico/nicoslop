@@ -18,6 +18,8 @@ export type FileScan = {
   path: string;
   /** Names declared inside functions and blocks, which a renamed copy may rename. */
   locals: ReadonlySet<string>;
+  /** Names the file imports or declares at its top level. */
+  topLevel: ReadonlySet<string>;
   tokens: Token[];
   lineStarts: readonly number[];
   windows: Window[];
@@ -66,7 +68,7 @@ function isTopLevel(node: ts.Node): boolean {
  * Names declared inside functions and blocks, which a copy can rename without changing behavior, plus `assumed`
  * names the file uses without declaring them at its top level.
  */
-function localNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): Set<string> {
+function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): { locals: Set<string>; topLevel: Set<string> } {
   const topLevel = new Set<string>();
   const declared: string[] = [];
   const visit = (node: ts.Node): void => {
@@ -94,7 +96,7 @@ function localNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): Set<string
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return new Set([...declared, ...assumed].filter((name) => !topLevel.has(name)));
+  return { locals: new Set([...declared, ...assumed].filter((name) => !topLevel.has(name))), topLevel };
 }
 
 /** True when the identifier names a property, key, tag, or type, which stays fixed across a renamed copy. */
@@ -217,7 +219,7 @@ type ScanInput = { path: string; text: string; nextList: () => number; assumed: 
 
 export function scanFile({ path, text, nextList, assumed }: ScanInput): FileScan {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
-  const locals = localNames(sf, assumed);
+  const { locals, topLevel } = declaredNames(sf, assumed);
   const tokens = collectTokens(sf, locals);
   const windows: Window[] = [];
   const codeBefore = [0];
@@ -256,7 +258,7 @@ export function scanFile({ path, text, nextList, assumed }: ScanInput): FileScan
   };
   visit(sf);
 
-  return { path, locals, tokens, lineStarts: sf.getLineStarts(), windows };
+  return { path, locals, topLevel, tokens, lineStarts: sf.getLineStarts(), windows };
 }
 
 export function lineOf(scan: FileScan, pos: number): number {
@@ -279,14 +281,21 @@ export function scanAll(files: readonly Source[]): FileScan[] {
 
 /**
  * Scans the repo's files, then drafts of code that may not run on their own. A name a draft uses without declaring
- * it counts as local when the repo declares it as a local somewhere, so a fragment cut from a function still
- * matches the function's other copies; imports and globals stay fixed.
+ * it counts as local when more of the repo's files declare it as a local than import it or declare it at their top
+ * level, so a fragment cut from a function still matches the function's other copies, while imports and globals
+ * stay fixed.
  */
 export function scanWithDrafts(files: readonly Source[], drafts: readonly Source[]): FileScan[] {
   let list = 0;
   const nextList = (): number => list++;
   const scans = files.map(({ path, text }) => scanFile({ path, text, nextList, assumed: new Set() }));
   if (drafts.length === 0) return scans;
-  const assumed = new Set(scans.flatMap((scan) => [...scan.locals]));
+  const count = (names: (scan: FileScan) => ReadonlySet<string>): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const scan of scans) for (const name of names(scan)) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return counts;
+  };
+  const top = count((scan) => scan.topLevel);
+  const assumed = new Set([...count((scan) => scan.locals)].filter(([name, n]) => n > (top.get(name) ?? 0)).map(([name]) => name));
   return [...scans, ...drafts.map(({ path, text }) => scanFile({ path, text, nextList, assumed }))];
 }

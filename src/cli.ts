@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { type Cluster, findClusters, MIN_LINES } from './clusters';
+import { type Cluster, findClusters, MIN_LINES, type Place } from './clusters';
 import {
   changesSince,
   defaultBase,
@@ -213,6 +213,7 @@ function runRepo(root: string, limit: number): Report {
 
 /** `file`, `file:12` or `file:12-40`. */
 function parseTarget(target: string): { file: string; from: number | null; to: number | null } {
+  if (target === '-' || existsSync(target)) return { file: target, from: null, to: null };
   const match = /^(.+?):(\d+)(?:-(\d+))?$/.exec(target);
   if (!match) return { file: target, from: null, to: null };
   const from = Number(match[2]);
@@ -233,7 +234,7 @@ function overlaps(a: Span, b: Span): boolean {
 function runLike(root: string, target: string): Report {
   const { file, from, to } = parseTarget(target);
   const tree = workingTree(root);
-  const rel = file === '-' ? null : relative(root, resolve(file));
+  const rel = file === '-' ? null : relative(realpathSync(root), realpathSync(resolve(file)));
   const inRepo = rel !== null && tree.some((f) => f.path === rel);
   const label = inRepo ? rel : file === '-' ? '(stdin)' : file;
   let drafts: SourceText[] = [];
@@ -249,11 +250,21 @@ function runLike(root: string, target: string): Report {
     for (const f of drafts) ours.add(f.path);
   }
   const query = (path: string): Span => ({ path, startLine: from ?? 1, endLine: to ?? Number.MAX_SAFE_INTEGER });
-  const isYours = (place: Span): boolean => ours.has(place.path) && overlaps(place, query(place.path));
-  const isTheirs = (place: Span): boolean => !ours.has(place.path) || (inRepo && !isYours(place));
   const shown = (place: Span): Span => ({ ...span(place), path: ours.has(place.path) ? label : place.path });
 
   const scans = scanWithDrafts(tree, drafts);
+  const scanOf = new Map(scans.map((scan) => [scan.path, scan]));
+  // A copy is yours when some of its code, not just a comment beside it, sits in the lines asked about.
+  const isYours = (place: Place): boolean => {
+    const scan = scanOf.get(place.path);
+    if (!scan || !ours.has(place.path)) return false;
+    const q = query(place.path);
+    return place.tokens.some((token) => {
+      const line = lineOf(scan, token.start);
+      return line >= q.startLine && line <= q.endLine;
+    });
+  };
+  const isTheirs = (place: Place): boolean => !ours.has(place.path) || (inRepo && !isYours(place));
   const matches: { cluster: Cluster; yours: Span[]; theirs: Span[] }[] = [];
   for (const cluster of findClusters(scans)) {
     const yours = [...new Map(cluster.places.filter(isYours).map((p) => [`${p.startLine}-${p.endLine}`, shown(p)])).values()];
