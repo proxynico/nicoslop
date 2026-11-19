@@ -16,6 +16,8 @@ export type Window = {
 
 export type FileScan = {
   path: string;
+  /** Names declared inside functions and blocks, which a renamed copy may rename. */
+  locals: ReadonlySet<string>;
   tokens: Token[];
   lineStarts: readonly number[];
   windows: Window[];
@@ -60,8 +62,11 @@ function isTopLevel(node: ts.Node): boolean {
   return parent !== undefined && ts.isSourceFile(parent);
 }
 
-/** Names declared inside functions and blocks, which a copy can rename without changing behavior. */
-function localNames(sf: ts.SourceFile): Set<string> {
+/**
+ * Names declared inside functions and blocks, which a copy can rename without changing behavior, plus `assumed`
+ * names the file uses without declaring them at its top level.
+ */
+function localNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): Set<string> {
   const topLevel = new Set<string>();
   const declared: string[] = [];
   const visit = (node: ts.Node): void => {
@@ -89,7 +94,7 @@ function localNames(sf: ts.SourceFile): Set<string> {
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return new Set(declared.filter((name) => !topLevel.has(name)));
+  return new Set([...declared, ...assumed].filter((name) => !topLevel.has(name)));
 }
 
 /** True when the identifier names a property, key, tag, or type, which stays fixed across a renamed copy. */
@@ -131,8 +136,7 @@ function isCode(node: ts.Node): boolean {
   return node.kind >= ts.SyntaxKind.FirstKeyword && node.kind <= ts.SyntaxKind.LastKeyword && !DATA_KEYWORDS.has(node.kind);
 }
 
-function collectTokens(sf: ts.SourceFile): Token[] {
-  const locals = localNames(sf);
+function collectTokens(sf: ts.SourceFile, locals: ReadonlySet<string>): Token[] {
   const tokens: Token[] = [];
   const visit = (node: ts.Node): void => {
     if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
@@ -209,9 +213,12 @@ export function exactText(tokens: Token[], start: number, end: number): string {
     .join('\u0001');
 }
 
-export function scanFile({ path, text, nextList }: { path: string; text: string; nextList: () => number }): FileScan {
+type ScanInput = { path: string; text: string; nextList: () => number; assumed: ReadonlySet<string> };
+
+export function scanFile({ path, text, nextList, assumed }: ScanInput): FileScan {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
-  const tokens = collectTokens(sf);
+  const locals = localNames(sf, assumed);
+  const tokens = collectTokens(sf, locals);
   const windows: Window[] = [];
   const codeBefore = [0];
   for (const token of tokens) codeBefore.push((codeBefore.at(-1) ?? 0) + (token.isCode ? 1 : 0));
@@ -249,7 +256,7 @@ export function scanFile({ path, text, nextList }: { path: string; text: string;
   };
   visit(sf);
 
-  return { path, tokens, lineStarts: sf.getLineStarts(), windows };
+  return { path, locals, tokens, lineStarts: sf.getLineStarts(), windows };
 }
 
 export function lineOf(scan: FileScan, pos: number): number {
@@ -263,9 +270,23 @@ export function lineOf(scan: FileScan, pos: number): number {
   return low;
 }
 
+type Source = { path: string; text: string };
+
 /** Scans every file, numbering lists across the whole set so windows from different files never share a list. */
-export function scanAll(files: readonly { path: string; text: string }[]): FileScan[] {
+export function scanAll(files: readonly Source[]): FileScan[] {
+  return scanWithDrafts(files, []);
+}
+
+/**
+ * Scans the repo's files, then drafts of code that may not run on their own. A name a draft uses without declaring
+ * it counts as local when the repo declares it as a local somewhere, so a fragment cut from a function still
+ * matches the function's other copies; imports and globals stay fixed.
+ */
+export function scanWithDrafts(files: readonly Source[], drafts: readonly Source[]): FileScan[] {
   let list = 0;
   const nextList = (): number => list++;
-  return files.map(({ path, text }) => scanFile({ path, text, nextList }));
+  const scans = files.map(({ path, text }) => scanFile({ path, text, nextList, assumed: new Set() }));
+  if (drafts.length === 0) return scans;
+  const assumed = new Set(scans.flatMap((scan) => [...scan.locals]));
+  return [...scans, ...drafts.map(({ path, text }) => scanFile({ path, text, nextList, assumed }))];
 }

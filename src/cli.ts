@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { type Cluster, findClusters, type Place } from './clusters';
+import { type Cluster, findClusters, MIN_LINES } from './clusters';
 import {
   changesSince,
   defaultBase,
@@ -14,44 +14,59 @@ import {
   newLineOf,
   repoRoot,
   revParse,
+  type SourceText,
   treeAt,
   workingTree,
 } from './git';
 import { renderPage, type RepoReport } from './page';
-import { scanAll } from './scan';
+import { type FileScan, lineOf, scanAll, scanWithDrafts } from './scan';
 
 const USAGE = `nicoslop finds copied code in a git repository's TypeScript and JavaScript.
 
   nicoslop [--base <ref>]   copies the current change adds, and copy groups it
                             edits in only some places, against <ref>
                             (default: the remote's default branch)
+  nicoslop like <file>[:<from>-<to>]
+                            code in this repo that the file, or those lines of
+                            it, repeats: check new code before writing it. The
+                            file can be a draft outside the repo, or - for
+                            TypeScript (TSX) on stdin
   nicoslop repo [--limit <n>]
                             the worst copy groups in the working tree (default 20)
   nicoslop page [<repo>...] [--out <file>]
                             one HTML page of every copy group on each repo's
                             default branch (default: this repo)
 
+  --json                    print the check, like or repo result as JSON
+
 An exact copy is the same code. A renamed copy is the same code with
-different local names or values.`;
+different local names or values. The check and like exit with 1 when they
+find copies to act on, and with 2 on an error.`;
 
 const MAX_PLACES = 8;
 
 type Command =
-  | { kind: 'diff'; base: string | undefined }
-  | { kind: 'repo'; limit: number }
+  | { kind: 'diff'; base: string | undefined; json: boolean }
+  | { kind: 'repo'; limit: number; json: boolean }
+  | { kind: 'like'; target: string; json: boolean }
   | { kind: 'page'; repos: string[]; out: string | undefined }
   | { kind: 'help' };
 
 function parseArgs(args: string[]): Command {
   if (args.includes('-h') || args.includes('--help')) return { kind: 'help' };
   const [first, ...rest] = args;
-  const options = (list: string[], allowed: string[]): { values: Map<string, string>; positional: string[] } => {
+  const options = (list: string[], allowed: string[]): { values: Map<string, string>; positional: string[]; json: boolean } => {
     const values = new Map<string, string>();
     const positional: string[] = [];
+    let json = false;
     for (let i = 0; i < list.length; i++) {
       const arg = list[i] ?? '';
-      if (!arg.startsWith('-')) {
+      if (!arg.startsWith('-') || arg === '-') {
         positional.push(arg);
+        continue;
+      }
+      if (arg === '--json' && first !== 'page') {
+        json = true;
         continue;
       }
       if (!allowed.includes(arg)) throw new Error(`unknown option ${arg}`);
@@ -60,33 +75,49 @@ function parseArgs(args: string[]): Command {
       values.set(arg, value);
       i++;
     }
-    return { values, positional };
+    return { values, positional, json };
   };
   if (first === 'repo') {
-    const { values, positional } = options(rest, ['--limit']);
+    const { values, positional, json } = options(rest, ['--limit']);
     if (positional.length > 0) throw new Error(`unexpected ${positional[0]}`);
     const limit = Number(values.get('--limit') ?? 20);
     if (!Number.isInteger(limit) || limit < 1) throw new Error('--limit must be a positive whole number');
-    return { kind: 'repo', limit };
+    return { kind: 'repo', limit, json };
+  }
+  if (first === 'like') {
+    const { positional, json } = options(rest, []);
+    const [target, extra] = positional;
+    if (target === undefined) throw new Error('like needs a file, a file:<from>-<to> range, or - for stdin');
+    if (extra !== undefined) throw new Error(`unexpected ${extra}`);
+    return { kind: 'like', target, json };
   }
   if (first === 'page') {
     const { values, positional } = options(rest, ['--out']);
     return { kind: 'page', repos: positional.length > 0 ? positional : ['.'], out: values.get('--out') };
   }
-  const { values, positional } = options(first === 'diff' ? rest : args, ['--base']);
+  const { values, positional, json } = options(first === 'diff' ? rest : args, ['--base']);
   if (positional.length > 0) throw new Error(`unknown command ${positional[0]}`);
-  return { kind: 'diff', base: values.get('--base') };
+  return { kind: 'diff', base: values.get('--base'), json };
 }
 
-function where(place: { path: string; startLine: number; endLine: number }): string {
+type Span = { path: string; startLine: number; endLine: number };
+
+/** What a command prints, as text or JSON, and whether it found copies to act on. */
+type Report = { text: string; json: object; found: boolean };
+
+function where(place: Span): string {
   return `${place.path}:${place.startLine}-${place.endLine}`;
+}
+
+function span({ path, startLine, endLine }: Span): Span {
+  return { path, startLine, endLine };
 }
 
 function describe(cluster: Cluster, index: number): string {
   return `${index + 1}. ${cluster.kind} copy, ${cluster.lines} lines, ${cluster.places.length} places`;
 }
 
-function more(places: Place[]): string[] {
+function more(places: readonly unknown[]): string[] {
   return places.length > MAX_PLACES ? [`   +${places.length - MAX_PLACES} more places`] : [];
 }
 
@@ -94,21 +125,21 @@ function plural(count: number, one: string, many: string): string {
   return `${count.toLocaleString('en-US')} ${count === 1 ? one : many}`;
 }
 
-type Row = { label: string; path: string; startLine: number; endLine: number };
+type Row = Span & { edited: boolean };
 
 /** Copy groups at the merge base that the change edits in some places and leaves alone in others. */
 function editedInPart(root: string, since: string, changes: FileChange[]): { cluster: Cluster; rows: Row[] }[] {
   if (!changes.some((c) => c.oldPath !== null && c.hunks.length > 0)) return [];
   const byOld = new Map(changes.flatMap((c) => (c.oldPath === null ? [] : [[c.oldPath, c] as const])));
   return findClusters(scanAll(treeAt(root, since))).flatMap((cluster) => {
-    const rows = cluster.places.flatMap((place): (Row & { edited: boolean })[] => {
+    const rows = cluster.places.flatMap((place): Row[] => {
       const change = byOld.get(place.path);
       const path = change?.newPath ?? place.path;
       if (!existsSync(join(root, path))) return [];
       const edited = editsWithin(change, place.startLine, place.endLine);
       const startLine = newLineOf(change, place.startLine);
       const endLine = Math.max(startLine, newLineOf(change, place.endLine));
-      return [{ label: edited ? 'edited   ' : 'unchanged', edited, path, startLine, endLine }];
+      return [{ path, startLine, endLine, edited }];
     });
     const edited = rows.filter((r) => r.edited);
     const untouched = rows.filter((r) => !r.edited);
@@ -116,10 +147,10 @@ function editedInPart(root: string, since: string, changes: FileChange[]): { clu
   });
 }
 
-function runDiff(root: string, base: string): string {
+function runDiff(root: string, base: string): Report {
   const since = mergeBase(root, base);
   const changes = changesSince(root, since);
-  if (changes.length === 0) return `nicoslop: no changes against ${base}`;
+  if (changes.length === 0) return { text: `nicoslop: no changes against ${base}`, json: { base, files: 0, added: [], partial: [] }, found: false };
   const byNew = new Map(changes.map((c) => [c.newPath, c]));
   const scans = scanAll(workingTree(root));
   const added = findClusters(scans).flatMap((cluster) => {
@@ -127,8 +158,19 @@ function runDiff(root: string, base: string): string {
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });
   const partial = editedInPart(root, since, changes);
+  const json = {
+    base,
+    files: scans.length,
+    added: added.map(({ cluster, marked }) => ({
+      kind: cluster.kind,
+      lines: cluster.lines,
+      places: marked.map(({ place, isNew }) => ({ ...span(place), new: isNew })),
+    })),
+    partial: partial.map(({ cluster, rows }) => ({ kind: cluster.kind, lines: cluster.lines, places: rows })),
+  };
+  const found = added.length > 0 || partial.length > 0;
   const scope = `against ${base}, ${plural(scans.length, 'file', 'files')}`;
-  if (added.length === 0 && partial.length === 0) return `nicoslop: no copies in this change (${scope})`;
+  if (!found) return { text: `nicoslop: no copies in this change (${scope})`, json, found };
   const lines = [`nicoslop: ${scope}`];
   if (added.length > 0) {
     lines.push('', `${plural(added.length, 'copy', 'copies')} this change adds. Reuse or merge each one:`);
@@ -142,26 +184,111 @@ function runDiff(root: string, base: string): string {
     lines.push('', `${plural(partial.length, 'copy group', 'copy groups')} this change edits in only some places. Update the others the same way, or merge them:`);
     partial.forEach(({ cluster, rows }, index) => {
       lines.push('', describe(cluster, index));
-      for (const row of rows.slice(0, MAX_PLACES)) lines.push(`   ${row.label}  ${where(row)}`);
+      for (const row of rows.slice(0, MAX_PLACES)) lines.push(`   ${row.edited ? 'edited   ' : 'unchanged'}  ${where(row)}`);
       lines.push(...more(cluster.places));
     });
   }
-  return lines.join('\n');
+  return { text: lines.join('\n'), json, found };
 }
 
-function runRepo(root: string, limit: number): string {
+function runRepo(root: string, limit: number): Report {
   const scans = scanAll(workingTree(root));
   const clusters = findClusters(scans);
   const exact = clusters.filter((c) => c.kind === 'exact').length;
+  const json = {
+    files: scans.length,
+    groups: clusters.length,
+    worst: clusters.slice(0, limit).map((c) => ({ kind: c.kind, lines: c.lines, places: c.places.map(span) })),
+  };
   const header = `nicoslop: ${plural(clusters.length, 'copy group', 'copy groups')} in ${plural(scans.length, 'file', 'files')} (${exact} exact, ${clusters.length - exact} renamed)`;
-  if (clusters.length === 0) return header;
+  if (clusters.length === 0) return { text: header, json, found: false };
   const lines = [`${header}; worst ${Math.min(limit, clusters.length)}:`];
   clusters.slice(0, limit).forEach((cluster, index) => {
     lines.push('', describe(cluster, index));
     for (const place of cluster.places.slice(0, MAX_PLACES)) lines.push(`   ${where(place)}`);
     lines.push(...more(cluster.places));
   });
-  return lines.join('\n');
+  return { text: lines.join('\n'), json, found: false };
+}
+
+/** `file`, `file:12` or `file:12-40`. */
+function parseTarget(target: string): { file: string; from: number | null; to: number | null } {
+  const match = /^(.+?):(\d+)(?:-(\d+))?$/.exec(target);
+  if (!match) return { file: target, from: null, to: null };
+  const from = Number(match[2]);
+  const to = Number(match[3] ?? match[2]);
+  if (from < 1 || to < from) throw new Error(`${target} has no lines: give <from>-<to> with <from> at most <to>`);
+  return { file: match[1] ?? target, from, to };
+}
+
+function overlaps(a: Span, b: Span): boolean {
+  return a.path === b.path && a.startLine <= b.endLine && b.startLine <= a.endLine;
+}
+
+/**
+ * Code in the repo that a file, a range of its lines, or a draft repeats. A draft is scanned as written, inside a
+ * function and inside an object literal, so top-level code, a function body's statements and a fragment of
+ * properties each parse the way the repo's copy does.
+ */
+function runLike(root: string, target: string): Report {
+  const { file, from, to } = parseTarget(target);
+  const tree = workingTree(root);
+  const rel = file === '-' ? null : relative(root, resolve(file));
+  const inRepo = rel !== null && tree.some((f) => f.path === rel);
+  const label = inRepo ? rel : file === '-' ? '(stdin)' : file;
+  let drafts: SourceText[] = [];
+  const ours = new Set<string>();
+  if (inRepo) ours.add(rel);
+  else {
+    const text = readFileSync(file === '-' ? 0 : resolve(file), 'utf8');
+    const name = file === '-' ? 'stdin.tsx' : basename(file);
+    const draft = { path: `(draft)/${name}`, text };
+    const inFunction = { path: `(draft in a function)/${name}`, text: `function nicoslop$draft() {${text}\n}` };
+    const inObject = { path: `(draft in an object)/${name}`, text: `const nicoslop$draft = {${text}\n};` };
+    drafts = [draft, inFunction, inObject];
+    for (const f of drafts) ours.add(f.path);
+  }
+  const query = (path: string): Span => ({ path, startLine: from ?? 1, endLine: to ?? Number.MAX_SAFE_INTEGER });
+  const isYours = (place: Span): boolean => ours.has(place.path) && overlaps(place, query(place.path));
+  const isTheirs = (place: Span): boolean => !ours.has(place.path) || (inRepo && !isYours(place));
+  const shown = (place: Span): Span => ({ ...span(place), path: ours.has(place.path) ? label : place.path });
+
+  const scans = scanWithDrafts(tree, drafts);
+  const matches: { cluster: Cluster; yours: Span[]; theirs: Span[] }[] = [];
+  for (const cluster of findClusters(scans)) {
+    const yours = [...new Map(cluster.places.filter(isYours).map((p) => [`${p.startLine}-${p.endLine}`, shown(p)])).values()];
+    const theirs = cluster.places.filter(isTheirs).map(span);
+    if (yours.length === 0 || theirs.length === 0) continue;
+    if (matches.some((m) => theirs.every((t) => m.theirs.some((s) => overlaps(s, t))))) continue;
+    matches.push({ cluster, yours, theirs });
+  }
+  const checkable = (scan: FileScan): boolean =>
+    ours.has(scan.path) &&
+    scan.windows.some((w) => {
+      const startLine = lineOf(scan, scan.tokens[w.tokenStart]?.start ?? 0);
+      const endLine = lineOf(scan, (scan.tokens[w.tokenEnd - 1]?.end ?? 1) - 1);
+      const q = query(scan.path);
+      return endLine - startLine + 1 >= MIN_LINES && startLine >= q.startLine && endLine <= q.endLine;
+    });
+  const tooSmall = matches.length === 0 && !scans.some(checkable);
+  const json = {
+    query: { path: label, startLine: from, endLine: to },
+    files: tree.length,
+    tooSmall,
+    matches: matches.map(({ cluster, yours, theirs }) => ({ kind: cluster.kind, lines: cluster.lines, yours, has: theirs })),
+  };
+  const found = matches.length > 0;
+  const scope = plural(tree.length, 'file', 'files');
+  if (tooSmall) return { text: `nicoslop: too small to compare (${scope}); it matches stretches of at least 60 tokens and ${MIN_LINES} lines`, json, found };
+  if (!found) return { text: `nicoslop: nothing in this repo repeats it (${scope})`, json, found };
+  const lines = [`nicoslop: ${plural(matches.length, 'stretch', 'stretches')} of it already in this repo (${scope}). Reuse or merge each one instead of writing it again:`];
+  matches.forEach(({ cluster, yours, theirs }, index) => {
+    lines.push('', `${index + 1}. ${cluster.kind} copy, ${cluster.lines} lines, ${plural(theirs.length, 'place', 'places')} already`);
+    for (const place of yours) lines.push(`   yours  ${where(place)}`);
+    for (const place of theirs.slice(0, MAX_PLACES)) lines.push(`   has    ${where(place)}`);
+    lines.push(...more(theirs));
+  });
+  return { text: lines.join('\n'), json, found };
 }
 
 function runPage(dirs: string[], out: string | undefined): string {
@@ -187,6 +314,11 @@ function runPage(dirs: string[], out: string | undefined): string {
   return path;
 }
 
+function print(report: Report, json: boolean): void {
+  console.log(json ? JSON.stringify(report.json, null, 2) : report.text);
+  if (report.found) process.exitCode = 1;
+}
+
 function main(): void {
   const command = parseArgs(Bun.argv.slice(2));
   switch (command.kind) {
@@ -194,14 +326,17 @@ function main(): void {
       console.log(USAGE);
       return;
     case 'repo':
-      console.log(runRepo(repoRoot(process.cwd()), command.limit));
+      print(runRepo(repoRoot(process.cwd()), command.limit), command.json);
+      return;
+    case 'like':
+      print(runLike(repoRoot(process.cwd()), command.target), command.json);
       return;
     case 'page':
       console.log(runPage(command.repos, command.out));
       return;
     case 'diff': {
       const root = repoRoot(process.cwd());
-      console.log(runDiff(root, command.base ?? defaultBase(root)));
+      print(runDiff(root, command.base ?? defaultBase(root)), command.json);
       return;
     }
     default: {
