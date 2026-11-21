@@ -16,7 +16,7 @@ export type Window = {
 
 export type FileScan = {
   path: string;
-  /** Names declared inside functions and blocks, which a renamed copy may rename. */
+  /** Names declared inside functions and blocks, which a nearly identical copy may rename. */
   locals: ReadonlySet<string>;
   /** Names the file imports or declares at its top level. */
   topLevel: ReadonlySet<string>;
@@ -99,7 +99,7 @@ function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): { local
   return { locals: new Set([...declared, ...assumed].filter((name) => !topLevel.has(name))), topLevel };
 }
 
-/** True when the identifier names a property, key, tag, or type, which stays fixed across a renamed copy. */
+/** True when the identifier names a property, key, tag, or type, which stays fixed across a nearly identical copy. */
 function isFixedName(id: ts.Identifier): boolean {
   const parent = id.parent;
   if (ts.isPropertyAccessExpression(parent)) return parent.name === id;
