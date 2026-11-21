@@ -2,7 +2,8 @@ import ts from 'typescript';
 
 export const MIN_TOKENS = 60;
 
-export type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean };
+/** `isContent` marks names, values and on-screen text, as against keywords and punctuation. */
+export type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean };
 type Norm = { kind: 'fixed'; text: string } | { kind: 'local'; name: string };
 
 export type Window = {
@@ -157,7 +158,8 @@ function collectTokens(sf: ts.SourceFile, locals: ReadonlySet<string>): Token[] 
     if (literal && !isJsxContent(node)) norm = { kind: 'fixed', text: literal };
     else if (ts.isIdentifier(node) && locals.has(node.text) && !isFixedName(node)) norm = { kind: 'local', name: node.text };
     else norm = { kind: 'fixed', text: exact };
-    tokens.push({ start, end: node.end, exact, norm, isCode: isCode(node) });
+    const isContent = ts.isIdentifier(node) || ts.isPrivateIdentifier(node) || ts.isJsxText(node) || literal !== undefined;
+    tokens.push({ start, end: node.end, exact, norm, isCode: isCode(node), isContent });
   };
   visit(sf);
   return tokens;
