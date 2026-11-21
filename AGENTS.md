@@ -5,7 +5,7 @@ Finds copied code in a git repository's TypeScript and JavaScript.
 - `nicoslop` checks the current change: the copies it adds, each with the existing code it repeats, and the copy groups it edits in only some places, each with the copies it left alone. An agent reuses, merges, or updates them before review.
 - `nicoslop like <file>:<from>-<to>` lists the code in the repo that those lines repeat, so an agent reuses it instead of writing it again. It also takes a whole file, a draft outside the repo, or `-` for code on stdin.
 - `nicoslop repo` lists the worst copy groups in the working tree, for reading.
-- `nicoslop page <repo>...` writes one HTML page of every copy group on each repo's default branch, with the parts that differ between copies highlighted and each copy linked to its lines on GitHub.
+- `nicoslop page <repo>...` writes one HTML page of every copy group on each repo's default branch, with the parts that differ between identical or nearly identical copies highlighted and each copy linked to its lines on GitHub.
 
 The repo-wide list is for reading, not a backlog: copies get merged by the change that touches them.
 
@@ -15,10 +15,10 @@ Agents in any repo use nicoslop this way.
 
 - After writing a function or any stretch of code over a few lines, run `nicoslop like <file>:<from>-<to>` on it and reuse or merge what it lists. Check code in its file: a draft or stdin has to guess which names it doesn't declare are imports, so it can miss a copy or match one that calls something else. Include a draft's imports when you check it.
 - Before review, run `nicoslop --base origin/<base branch>`. Reuse or merge each copy the change adds, and give each copy it left alone the same edit or merge the group. Keep a copy only for a reason you write in the pull request.
-- Exit status 1 means copies to act on, 0 means none, and 2 means it could not run: read 2 as no answer, never as no copies. "Too small to compare" is also no answer. `--json` prints the same result for a script.
+- Exit status 1 means identical or nearly identical copies to act on, 0 means none, and 2 means it could not run: read 2 as no answer, never as no copies. Loosely similar copies alone exit 0. "Too small to compare" is also no answer. `--json` prints the same result for a script; the change check puts loosely similar copies in their own `loose` array, never in `added`.
 - Never rename, reformat, split or move code to get out of a match.
 
-Fix copy groups in kind order: every identical copy first, then every nearly identical copy. For an identical group, keep one copy as the shared code; for a nearly identical group, extract one shared function that takes what differs as parameters. For each group:
+Fix copy groups in kind order: every identical copy first, then every nearly identical copy, then loosely similar groups last. For an identical group, keep one copy as the shared code; for a nearly identical group, extract one shared function that takes what differs as parameters; merge a loosely similar group only when the merged code is simpler than the copies, and otherwise leave it. For each group:
 
 1. Read every copy it lists before editing any of them.
 2. Put the shared code in the most general module every caller can depend on.
@@ -40,6 +40,12 @@ Fix copy groups in kind order: every identical copy first, then every nearly ide
 - On-screen JSX text and JSX attribute strings stay fixed, because two screens that differ only in labels or classes are not copies.
 - Overlapping matching windows join into one stretch per copy, and a group whose every copy a bigger group already covers by at least half is dropped. A group is reported when it spans at least 5 lines.
 - An identical copy matches token for token; a nearly identical copy matches only after placeholders.
+- A loosely similar copy shares at least half its content in order, with edits that break every unbroken 60-token run. Content is names, values and on-screen text; keywords and punctuation are left out, and values stay exact, because two calls that differ only in a table name or a string are different calls.
+  - Candidates come from MinHash over shingles of 3 content tokens in every window, with LSH in 20 bands of 3 hashes: a pair whose shingles overlap by half gets compared 93% of the time, one that overlaps by a fifth 15% of the time. A bucket of more than 50 windows is skipped: it holds boilerplate repeated through a file, whose pairs would all be compared.
+  - Each candidate pair is aligned: names, values and text match exactly, and local names match under one consistent renaming. The pair is kept when the matched tokens are at least half the longer side's (0.50, Deslop's `similar_min_content`). Kept pairs that overlap on both sides join into one stretch.
+  - The joined stretch is checked again, and must also have a copied core of 14 content tokens matched in a row, and each copy in a loosely similar group spans at least 8 lines itself. Without the core and the 8 lines, lists that repeat a library's names under different keys, such as validator objects and query chains, outnumbered the real copies.
+  - A copy joins a loosely similar group only when it matches every copy already in the group, because a chain of matches doesn't make its ends alike; a matching pair that fits no group forms its own, so B matching C is still reported when B is already grouped with A. A pair inside one identical or nearly identical group is not also loosely similar, and a loosely similar group is dropped when another group covers each of its copies by half.
+  - Loosely similar groups are listed after the others in `repo`, `like` and the change check, under a line saying to merge one only when the merged code is simpler. They never set exit 1 and stay out of the change check's `added`, like Deslop's default total, so a reader that caps how many groups it shows keeps room for the copies to act on. JSON puts them in the change check's `loose` array, and in `like`'s `matches` and `repo`'s `worst` with kind `loosely_similar`.
 
 ## Scope
 
@@ -47,7 +53,7 @@ Fix copy groups in kind order: every identical copy first, then every nearly ide
 - Tests are skipped (`*.test.*`, `*.spec.*`, `test/`, `tests/`, `__tests__/`, `e2e/`): repeated test cases are deliberate and drowned out every real copy.
 - The change check compares the working tree, uncommitted and untracked files included, with its merge base on `--base`, by default the remote's default branch (`origin/HEAD`), then the first of `origin/main`, `origin/master`, `main` and `master` that exists.
   - A copy is new when the change added at least half its lines; an edit inside an old copy is not a new copy.
-  - Copy groups edited in only some places are found in the merge base's code, because an edited copy no longer matches the others. Untouched copies' lines are shifted to where they sit after the change.
+  - Copy groups edited in only some places are found in the merge base's code, because an edited copy no longer matches the others, and are identical or nearly identical only. Untouched copies' lines are shifted to where they sit after the change.
 - `like` compares against the working tree. Lines inside the repo are read in their own file. A draft is read three ways, as written, inside a function and inside an object literal, so a fragment of statements or properties still parses; each of those is read three more ways for the names it uses without declaring: none local, those more of the repo's files declare as a local than import, and every name any file declares as a local. Every match from the nine readings is kept, so neither an imported name nor a renamed local hides a copy. A range matches a copy only when the copy has code, not just a comment, on those lines. `like` keeps every copy group, even one a bigger group half covers, so a group that holds the lines asked about is never dropped for one that doesn't; it leaves out only a match an earlier one already holds exactly.
 - The page reads each repo's committed default branch through `origin/HEAD`, never its working tree, so its GitHub links point at the exact lines. Run `git fetch` in each repo first, or the page shows a stale branch. It writes to `$TMPDIR/nicoslop/nicoslop-copies.html` unless `--out` says otherwise; upload it with Nico's file-upload under that same name, so its link stays the same.
 
