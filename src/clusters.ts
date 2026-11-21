@@ -5,7 +5,11 @@ export const MIN_LINES = 5;
 type Occ = { file: number; list: number; first: number; last: number; tokenStart: number; tokenEnd: number };
 
 export type Place = { path: string; startLine: number; endLine: number; tokens: readonly Token[] };
-export type Cluster = { kind: 'exact' | 'renamed'; tokens: number; lines: number; mass: number; places: Place[] };
+export type Cluster = { kind: 'identical' | 'nearly_identical'; tokens: number; lines: number; mass: number; places: Place[] };
+
+export function kindName(kind: Cluster['kind']): string {
+  return kind.replaceAll('_', ' ');
+}
 
 /** Windows with the same normalized code, at most one per stretch of a list. */
 function matchingWindows(scans: FileScan[]): Occ[][] {
@@ -113,7 +117,7 @@ export function findClusters(scans: FileScan[], { keepCovered = false } = {}): C
     if (lines < MIN_LINES) continue;
     const texts = new Set(located.map(({ scan, occ }) => exactText(scan.tokens, occ.tokenStart, occ.tokenEnd)));
     const tokens = Math.max(...occs.map((occ) => occ.tokenEnd - occ.tokenStart));
-    clusters.push({ kind: texts.size === 1 ? 'exact' : 'renamed', tokens, lines, mass: mass(occs), places });
+    clusters.push({ kind: texts.size === 1 ? 'identical' : 'nearly_identical', tokens, lines, mass: mass(occs), places });
   }
   return clusters.sort((a, b) => b.mass - a.mass);
 }

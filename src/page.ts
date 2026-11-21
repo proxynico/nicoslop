@@ -1,4 +1,4 @@
-import type { Cluster, Place } from './clusters';
+import { type Cluster, kindName, type Place } from './clusters';
 
 export type RepoReport = { name: string; url: string | null; branch: string; rev: string; files: number; texts: Map<string, string>; clusters: Cluster[] };
 
@@ -61,13 +61,13 @@ function group(repo: RepoReport, cluster: Cluster, index: number, slug: string):
       return `<li><div class="where">${placeLink(repo, place)}</div><pre><code>${codeOf(text, place, marks[i] ?? new Set())}</code></pre></li>`;
     })
     .join('');
-  return `<details class="grp" id="${slug}-${index + 1}"><summary><span class="sq ${cluster.kind}"></span><b>#${index + 1} ${cluster.kind} copy</b> · ${cluster.lines} lines · ${cluster.places.length} places<span class="first">${esc(cluster.places[0]?.path ?? '')}</span></summary><ol class="copies">${copies}</ol></details>`;
+  return `<details class="grp" id="${slug}-${index + 1}"><summary><span class="sq ${cluster.kind}"></span><b>#${index + 1} ${kindName(cluster.kind)} copy</b> · ${cluster.lines} lines · ${cluster.places.length} places<span class="first">${esc(cluster.places[0]?.path ?? '')}</span></summary><ol class="copies">${copies}</ol></details>`;
 }
 
 function section(repo: RepoReport): string {
   const slug = repo.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
   const tiles = repo.clusters
-    .map((c, i) => `<a class="tile ${c.kind}" href="#${slug}-${i + 1}" title="${c.kind} copy, ${c.lines} lines, ${c.places.length} places">${i + 1}</a>`)
+    .map((c, i) => `<a class="tile ${c.kind}" href="#${slug}-${i + 1}" title="${kindName(c.kind)} copy, ${c.lines} lines, ${c.places.length} places">${i + 1}</a>`)
     .join('');
   const body = repo.clusters.length === 0 ? '<p class="cap">No copies.</p>' : `<div class="tiles">${tiles}</div><details class="list"><summary>${repo.clusters.length === 1 ? "The group" : `All ${repo.clusters.length} groups`}</summary>${repo.clusters.map((c, i) => group(repo, c, i, slug)).join('')}</details>`;
   return `<section id="${slug}"><h2>${esc(repo.name)} <span class="cnt">${repo.clusters.length}</span></h2><p class="cap">${esc(repo.branch)} at ${repo.rev.slice(0, 7)}, ${repo.files} files</p>${body}</section>`;
@@ -75,11 +75,11 @@ function section(repo: RepoReport): string {
 
 export function renderPage(repos: RepoReport[], generated: Date): string {
   const all = repos.flatMap((r) => r.clusters);
-  const exact = all.filter((c) => c.kind === 'exact').length;
+  const identical = all.filter((c) => c.kind === 'identical').length;
   const max = Math.max(1, ...repos.map((r) => r.clusters.length));
   const bars = repos
     .map((r) => {
-      const ex = r.clusters.filter((c) => c.kind === 'exact').length;
+      const ex = r.clusters.filter((c) => c.kind === 'identical').length;
       const slug = r.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
       return `<li><a class="bar" href="#${slug}"><span class="bn">${esc(r.name)}</span><span class="track"><span class="ex" style="width:${(ex / max) * 100}%"></span><span class="re" style="width:${((r.clusters.length - ex) / max) * 100}%"></span></span><span class="bv">${r.clusters.length}</span></a></li>`;
     })
@@ -97,9 +97,9 @@ ul,ol{list-style:none;margin:0;padding:0}.bar{display:grid;grid-template-columns
 .bn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.track{display:flex;height:10px}.ex{background:var(--fg)}.re{background:var(--gray)}.bv{text-align:right}
 .legend{font-size:11px;color:var(--mute);margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px 14px}.legend i{display:inline-block;width:8px;height:8px;margin-right:5px;vertical-align:middle}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(34px,1fr));gap:4px;margin:6px 0 10px}.tile{display:flex;align-items:center;justify-content:center;height:30px;border-radius:5px;font-size:12px;text-decoration:none}
-.tile.exact{background:var(--fg);color:#000}.tile.renamed{background:var(--gray);color:#fff}
+.tile.identical{background:var(--fg);color:#000}.tile.nearly_identical{background:var(--gray);color:#fff}
 .grp{border-bottom:1px solid var(--line);padding:6px 0}.grp summary{cursor:pointer;font-size:13px;list-style:none}.grp summary::-webkit-details-marker{display:none}
-.sq{display:inline-block;width:8px;height:8px;margin-right:7px;vertical-align:1px}.sq.exact{background:var(--fg)}.sq.renamed{background:var(--gray)}
+.sq{display:inline-block;width:8px;height:8px;margin-right:7px;vertical-align:1px}.sq.identical{background:var(--fg)}.sq.nearly_identical{background:var(--gray)}
 .first{display:block;margin-left:15px;color:var(--mute);font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .copies li{margin:8px 0 0}.where{font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
 pre{margin:4px 0 0;padding:8px 10px;background:#111;border:1px solid var(--line);border-radius:8px;overflow-x:auto;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d1d1d6}
@@ -108,9 +108,9 @@ details.list>summary{cursor:pointer;font-size:12px;color:var(--mute);margin:2px 
 </style></head><body><main>
 <h1>${esc(title)}</h1>
 <p class="sub">Each repo's default branch, ${esc(date)}. Tests and generated files left out. Tap a number to open its copies.</p>
-<div class="nums"><div><div class="n">${all.length}</div><div class="nl">copy groups</div></div><div><div class="n">${exact}</div><div class="nl">exact copies</div></div><div><div class="n">${all.length - exact}</div><div class="nl">renamed copies</div></div></div>
+<div class="nums"><div><div class="n">${all.length}</div><div class="nl">copy groups</div></div><div><div class="n">${identical}</div><div class="nl">identical copies</div></div><div><div class="n">${all.length - identical}</div><div class="nl">nearly identical copies</div></div></div>
 ${repos.length > 1 ? `<ul>${bars}</ul>` : ''}
-<div class="legend"><span><i style="background:var(--fg)"></i>exact copy</span><span><i style="background:var(--gray)"></i>renamed copy: names or values differ</span><span><i style="background:rgb(255 214 10 / 45%)"></i>differs between copies</span></div>
+<div class="legend"><span><i style="background:var(--fg)"></i>identical copy</span><span><i style="background:var(--gray)"></i>nearly identical copy: names or values differ</span><span><i style="background:rgb(255 214 10 / 45%)"></i>differs between copies</span></div>
 ${repos.map(section).join('')}
 <details class="src"><summary>Source</summary><p>nicoslop page, reading each repo's committed default branch (not its working tree), ranked by copied size times extra copies. Links open the exact lines at that commit on GitHub.</p></details>
 </main><script>

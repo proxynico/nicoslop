@@ -18,6 +18,13 @@ Agents in any repo use nicoslop this way.
 - Exit status 1 means copies to act on, 0 means none, and 2 means it could not run: read 2 as no answer, never as no copies. "Too small to compare" is also no answer. `--json` prints the same result for a script.
 - Never rename, reformat, split or move code to get out of a match.
 
+Fix copy groups in kind order: every identical copy first, then every nearly identical copy. For an identical group, keep one copy as the shared code; for a nearly identical group, extract one shared function that takes what differs as parameters. For each group:
+
+1. Read every copy it lists before editing any of them.
+2. Put the shared code in the most general module every caller can depend on.
+3. Point every caller at the shared code and delete the old copies.
+4. Run the tests, then re-run nicoslop. The group is fixed when nicoslop no longer lists it.
+
 ## Stack and commands
 
 - Bun and TypeScript with `strict: true`. One dependency, `typescript` 6, for its parser: TypeScript 7 no longer ships the JavaScript compiler API.
@@ -29,10 +36,10 @@ Agents in any repo use nicoslop this way.
 ## How it matches
 
 - Every list in the syntax tree, such as statements, class members, object properties, array elements, and JSX children, is cut into windows of at least 60 tokens; imports and re-exports split a list. A window with no names or keywords is plain data, such as a table of strings, and is skipped.
-- Two windows match when their tokens match after local names (parameters and variables declared inside functions) and values (strings, numbers, regular expressions) are replaced by placeholders. Property names, object keys, JSX tags, types, imports, and top-level names stay fixed, because changing them changes what the code calls or produces. A shorthand key such as `{ rateRows }` is a key, so renaming it is not a renamed copy.
+- Two windows match when their tokens match after local names (parameters and variables declared inside functions) and values (strings, numbers, regular expressions) are replaced by placeholders. Property names, object keys, JSX tags, types, imports, and top-level names stay fixed, because changing them changes what the code calls or produces. A shorthand key such as `{ rateRows }` is a key, so renaming it does not make a nearly identical copy.
 - On-screen JSX text and JSX attribute strings stay fixed, because two screens that differ only in labels or classes are not copies.
 - Overlapping matching windows join into one stretch per copy, and a group whose every copy a bigger group already covers by at least half is dropped. A group is reported when it spans at least 5 lines.
-- An exact copy matches token for token; a renamed copy matches only after placeholders.
+- An identical copy matches token for token; a nearly identical copy matches only after placeholders.
 
 ## Scope
 

@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { type Cluster, findClusters, MIN_LINES, type Place } from './clusters';
+import { type Cluster, findClusters, kindName, MIN_LINES, type Place } from './clusters';
 import {
   changesSince,
   defaultBase,
@@ -42,11 +42,9 @@ const USAGE = `nicoslop finds copied code in a git repository's TypeScript and J
                             <dir>. Bun reads bunfig.toml and .env from where it
                             starts, so start it elsewhere for code you don't trust
 
-An exact copy is the same code. A renamed copy is the same code with
-different local names or values. The check and like exit with 1 when they
+An identical copy is the same code. A nearly identical copy is the same code
+with different local names or values. The check and like exit with 1 when they
 find copies to act on, and with 2 on an error.`;
-
-const MAX_PLACES = 8;
 
 type Command =
   | { kind: 'diff'; base: string | undefined; json: boolean }
@@ -117,11 +115,7 @@ function span({ path, startLine, endLine }: Span): Span {
 }
 
 function describe(cluster: Cluster, index: number): string {
-  return `${index + 1}. ${cluster.kind} copy, ${cluster.lines} lines, ${cluster.places.length} places`;
-}
-
-function more(places: readonly unknown[]): string[] {
-  return places.length > MAX_PLACES ? [`   +${places.length - MAX_PLACES} more places`] : [];
+  return `${index + 1}. ${kindName(cluster.kind)} copy, ${cluster.lines} lines, ${cluster.places.length} places`;
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -179,16 +173,14 @@ function runDiff(root: string, base: string): Report {
     lines.push('', `${plural(added.length, 'copy', 'copies')} this change adds. Reuse or merge each one:`);
     added.forEach(({ cluster, marked }, index) => {
       lines.push('', describe(cluster, index));
-      for (const { place, isNew } of marked.slice(0, MAX_PLACES)) lines.push(`   ${isNew ? 'new' : 'has'}  ${where(place)}`);
-      lines.push(...more(cluster.places));
+      for (const { place, isNew } of marked) lines.push(`   ${isNew ? 'new' : 'has'}  ${where(place)}`);
     });
   }
   if (partial.length > 0) {
     lines.push('', `${plural(partial.length, 'copy group', 'copy groups')} this change edits in only some places. Update the others the same way, or merge them:`);
     partial.forEach(({ cluster, rows }, index) => {
       lines.push('', describe(cluster, index));
-      for (const row of rows.slice(0, MAX_PLACES)) lines.push(`   ${row.edited ? 'edited   ' : 'unchanged'}  ${where(row)}`);
-      lines.push(...more(cluster.places));
+      for (const row of rows) lines.push(`   ${row.edited ? 'edited   ' : 'unchanged'}  ${where(row)}`);
     });
   }
   return { text: lines.join('\n'), json, found };
@@ -197,19 +189,18 @@ function runDiff(root: string, base: string): Report {
 function runRepo(root: string, limit: number): Report {
   const scans = scanAll(workingTree(root));
   const clusters = findClusters(scans);
-  const exact = clusters.filter((c) => c.kind === 'exact').length;
+  const identical = clusters.filter((c) => c.kind === 'identical').length;
   const json = {
     files: scans.length,
     groups: clusters.length,
     worst: clusters.slice(0, limit).map((c) => ({ kind: c.kind, lines: c.lines, places: c.places.map(span) })),
   };
-  const header = `nicoslop: ${plural(clusters.length, 'copy group', 'copy groups')} in ${plural(scans.length, 'file', 'files')} (${exact} exact, ${clusters.length - exact} renamed)`;
+  const header = `nicoslop: ${plural(clusters.length, 'copy group', 'copy groups')} in ${plural(scans.length, 'file', 'files')} (${identical} identical, ${clusters.length - identical} nearly identical)`;
   if (clusters.length === 0) return { text: header, json, found: false };
   const lines = [`${header}; worst ${Math.min(limit, clusters.length)}:`];
   clusters.slice(0, limit).forEach((cluster, index) => {
     lines.push('', describe(cluster, index));
-    for (const place of cluster.places.slice(0, MAX_PLACES)) lines.push(`   ${where(place)}`);
-    lines.push(...more(cluster.places));
+    for (const place of cluster.places) lines.push(`   ${where(place)}`);
   });
   return { text: lines.join('\n'), json, found: false };
 }
@@ -301,10 +292,9 @@ function runLike(root: string, target: string): Report {
   if (!found) return { text: `nicoslop: nothing in this repo repeats it (${scope})`, json, found };
   const lines = [`nicoslop: ${plural(matches.length, 'stretch', 'stretches')} of it already in this repo (${scope}). Reuse or merge each one instead of writing it again:`];
   matches.forEach(({ cluster, yours, theirs }, index) => {
-    lines.push('', `${index + 1}. ${cluster.kind} copy, ${cluster.lines} lines, ${plural(theirs.length, 'place', 'places')} already`);
+    lines.push('', `${index + 1}. ${kindName(cluster.kind)} copy, ${cluster.lines} lines, ${plural(theirs.length, 'place', 'places')} already`);
     for (const place of yours) lines.push(`   yours  ${where(place)}`);
-    for (const place of theirs.slice(0, MAX_PLACES)) lines.push(`   has    ${where(place)}`);
-    lines.push(...more(theirs));
+    for (const place of theirs) lines.push(`   has    ${where(place)}`);
   });
   return { text: lines.join('\n'), json, found };
 }
