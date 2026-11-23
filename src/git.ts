@@ -4,7 +4,9 @@ import { join } from 'node:path';
 const SOURCE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const SKIPPED = /(\.d\.[cm]?ts|\.min\.js)$|(^|\/)(_generated|node_modules)\//;
 const TESTS = /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+// A generated-code banner: one of these phrases in the comments a file opens with, not anywhere near its top.
 const GENERATED = /@generated|auto-?generated|do not edit/i;
+const LEADING_COMMENTS = /^(?:#![^\n]*)?(?:\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/))*/;
 const MAX_BYTES = 1_000_000;
 
 export type SourceText = { path: string; text: string };
@@ -38,7 +40,7 @@ function isSource(path: string): boolean {
 }
 
 function isScannable(text: string): boolean {
-  return text.length <= MAX_BYTES && !GENERATED.test(text.slice(0, 1000));
+  return text.length <= MAX_BYTES && !GENERATED.test((LEADING_COMMENTS.exec(text)?.[0] ?? '').slice(0, 1000));
 }
 
 /** Source files in the working tree, tracked or untracked but not ignored. */

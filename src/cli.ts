@@ -19,7 +19,7 @@ import {
   workingTree,
 } from './git';
 import { renderPage, type RepoReport } from './page';
-import { type Assume, type FileScan, lineOf, scanAll, scanWithDrafts } from './scan';
+import { type Assume, type FileScan, lineOf, scanAll, scanWithDrafts, type Token } from './scan';
 
 const USAGE = `nicoslop finds copied code in a git repository's TypeScript and JavaScript.
 
@@ -276,13 +276,17 @@ function runLike(root: string, target: string): Report {
 
   const scans = scanWithDrafts(tree, drafts);
   const scanOf = new Map(scans.map((scan) => [scan.path, scan]));
-  const shown = (place: Place): Span[] => {
+  // A draft read in a function or an object is wrapped in code it doesn't have; only the draft's own tokens count.
+  const own = (place: Place): readonly Token[] => {
     const range = draftText.get(place.path);
+    return range ? place.tokens.filter((token) => token.start >= range.from && token.end <= range.to) : place.tokens;
+  };
+  const shown = (place: Place): Span[] => {
     const scan = scanOf.get(place.path);
-    if (!range || !scan) return [{ ...span(place), path: ours.has(place.path) ? label : place.path }];
-    const own = place.tokens.filter((token) => token.start >= range.from && token.end <= range.to);
-    const first = own[0];
-    const last = own.at(-1);
+    if (!draftText.has(place.path) || !scan) return [{ ...span(place), path: ours.has(place.path) ? label : place.path }];
+    const tokens = own(place);
+    const first = tokens[0];
+    const last = tokens.at(-1);
     return first && last ? [{ path: label, startLine: lineOf(scan, first.start), endLine: lineOf(scan, last.end - 1) }] : [];
   };
   // A copy is yours when some of its code, not just a comment beside it, sits in the lines asked about.
@@ -290,25 +294,29 @@ function runLike(root: string, target: string): Report {
     const scan = scanOf.get(place.path);
     if (!scan || !ours.has(place.path)) return false;
     const q = query(place.path);
-    return place.tokens.some((token) => lineOf(scan, token.start) <= q.endLine && lineOf(scan, token.end - 1) >= q.startLine);
+    return own(place).some((token) => lineOf(scan, token.start) <= q.endLine && lineOf(scan, token.end - 1) >= q.startLine);
   };
   const isTheirs = (place: Place): boolean => !ours.has(place.path) || (inRepo && !isYours(place));
   type Reach = { path: string; start: number; end: number };
   const reach = (p: Place): Reach => ({ path: p.path, start: p.tokens[0]?.start ?? 0, end: p.tokens.at(-1)?.end ?? 0 });
-  const matches: { cluster: Cluster; yours: Span[]; theirs: Span[]; reaches: Reach[] }[] = [];
+  const length = (p: Span): number => p.endLine - p.startLine + 1;
+  const matches: { cluster: Cluster; lines: number; yours: Span[]; theirs: Span[]; reaches: Reach[] }[] = [];
   for (const cluster of findClusters(scans, { keepCovered: true })) {
     const yours = [...new Map(cluster.places.filter(isYours).flatMap(shown).map((p) => [`${p.startLine}-${p.endLine}`, p])).values()].filter(
-      (p) => !isLoose(cluster) || p.endLine - p.startLine + 1 >= MIN_LOOSE_LINES,
+      (p) => !isLoose(cluster) || length(p) >= MIN_LOOSE_LINES,
     );
     const places = cluster.places.filter(isTheirs);
     if (yours.length === 0 || places.length === 0) continue;
+    // Counted from the lines shown, so a draft's wrapper adds none.
+    const lines = Math.max(...[...yours, ...places].map(length));
+    if (lines < MIN_LINES) continue;
     // The readings of a draft can find a match again, or a piece of a bigger one. A match is left out only when
     // an earlier one already has every line of yours and the very same code of every repo place.
     const reaches = places.map(reach);
     const inside = (p: Span, list: Span[]): boolean => list.some((q) => q.path === p.path && q.startLine <= p.startLine && p.endLine <= q.endLine);
     const within = (r: Reach, list: Reach[]): boolean => list.some((q) => q.path === r.path && q.start <= r.start && r.end <= q.end);
     if (matches.some((m) => yours.every((p) => inside(p, m.yours)) && reaches.every((r) => within(r, m.reaches)))) continue;
-    matches.push({ cluster, yours, theirs: places.map(span), reaches });
+    matches.push({ cluster, lines, yours, theirs: places.map(span), reaches });
   }
   const checkable = (scan: FileScan): boolean =>
     ours.has(scan.path) &&
@@ -323,15 +331,15 @@ function runLike(root: string, target: string): Report {
     query: { path: label, startLine: from, endLine: to },
     files: tree.length,
     tooSmall,
-    matches: matches.map(({ cluster, yours, theirs }) => ({ kind: cluster.kind, lines: cluster.lines, yours, has: theirs })),
+    matches: matches.map(({ cluster, lines, yours, theirs }) => ({ kind: cluster.kind, lines, yours, has: theirs })),
   };
   const found = matches.some(({ cluster }) => !isLoose(cluster));
   const scope = plural(tree.length, 'file', 'files');
   if (tooSmall) return { text: `nicoslop: too small to compare (${scope}); it matches stretches of at least 60 tokens and ${MIN_LINES} lines`, json, found };
   if (matches.length === 0) return { text: `nicoslop: nothing in this repo repeats it (${scope})`, json, found };
   const lines = [`nicoslop: ${plural(matches.length, 'stretch', 'stretches')} of it already in this repo (${scope})`];
-  appendByKind(lines, matches, 'Reuse or merge each one instead of writing it again:', ({ cluster, yours, theirs }, index) => [
-    `${index + 1}. ${kindName(cluster.kind)} copy, ${cluster.lines} lines, ${plural(theirs.length, 'place', 'places')} already`,
+  appendByKind(lines, matches, 'Reuse or merge each one instead of writing it again:', ({ cluster, lines: count, yours, theirs }, index) => [
+    `${index + 1}. ${kindName(cluster.kind)} copy, ${count} lines, ${plural(theirs.length, 'place', 'places')} already`,
     ...yours.map((place) => `   yours  ${where(place)}`),
     ...theirs.map((place) => `   has    ${where(place)}`),
   ]);
