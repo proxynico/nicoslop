@@ -134,6 +134,94 @@ function overlap(a: Occ, b: Occ): boolean {
 
 type Match = { share: number; core: number };
 
+type Step = { i: number; j: number; follows: boolean };
+
+/** One longest common subsequence of two sequences of lengths n and m under `same`, each step marking whether it follows the previous one without a gap. */
+function lcs(n: number, m: number, same: (i: number, j: number) => boolean): Step[] {
+  const width = m + 1;
+  const table = new Uint16Array((n + 1) * width);
+  const at = (i: number, j: number): number => table[i * width + j] ?? 0;
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) table[i * width + j] = same(i - 1, j - 1) ? at(i - 1, j - 1) + 1 : Math.max(at(i - 1, j), at(i, j - 1));
+  }
+  const steps: Step[] = [];
+  let follows = true;
+  for (let i = n, j = m; i > 0 && j > 0; ) {
+    if (same(i - 1, j - 1) && at(i, j) === at(i - 1, j - 1) + 1) {
+      steps.push({ i: i - 1, j: j - 1, follows });
+      follows = true;
+      i--;
+      j--;
+    } else {
+      follows = false;
+      if (at(i - 1, j) >= at(i, j - 1)) i--;
+      else j--;
+    }
+  }
+  return steps;
+}
+
+/**
+ * The one-to-one renaming of local names that lines up the most occurrences, from `counts` of how often each name
+ * lined up with each other: a maximum-weight matching found by the Hungarian method, so a renaming that lines up a
+ * few more times can't block two that together line up more.
+ */
+function bestRenaming(counts: Map<string, Map<string, number>>): Map<string, string> {
+  const froms = [...counts.keys()];
+  const tos = [...new Set([...counts.values()].flatMap((row) => [...row.keys()]))];
+  const size = Math.max(froms.length, tos.length);
+  const weight = (r: number, c: number): number => counts.get(froms[r - 1] ?? '')?.get(tos[c - 1] ?? '') ?? 0;
+  // Rows and columns count from 1; column 0 and row 0 stand for none. owner[c] is the row matched to column c.
+  const rowPotential = new Float64Array(size + 1);
+  const colPotential = new Float64Array(size + 1);
+  const owner = new Int32Array(size + 1);
+  const way = new Int32Array(size + 1);
+  for (let r = 1; r <= size; r++) {
+    owner[0] = r;
+    let col = 0;
+    const slack = new Float64Array(size + 1).fill(Infinity);
+    const used = new Uint8Array(size + 1);
+    do {
+      used[col] = 1;
+      const row = owner[col] ?? 0;
+      let delta = Infinity;
+      let next = 0;
+      for (let c = 1; c <= size; c++) {
+        if (used[c]) continue;
+        const cost = -weight(row, c) - (rowPotential[row] ?? 0) - (colPotential[c] ?? 0);
+        if (cost < (slack[c] ?? Infinity)) {
+          slack[c] = cost;
+          way[c] = col;
+        }
+        if ((slack[c] ?? Infinity) < delta) {
+          delta = slack[c] ?? Infinity;
+          next = c;
+        }
+      }
+      for (let c = 0; c <= size; c++) {
+        if (used[c]) {
+          rowPotential[owner[c] ?? 0] = (rowPotential[owner[c] ?? 0] ?? 0) + delta;
+          colPotential[c] = (colPotential[c] ?? 0) - delta;
+        } else slack[c] = (slack[c] ?? 0) - delta;
+      }
+      col = next;
+    } while (owner[col] !== 0);
+    do {
+      const prev = way[col] ?? 0;
+      owner[col] = owner[prev] ?? 0;
+      col = prev;
+    } while (col !== 0);
+  }
+  const renaming = new Map<string, string>();
+  for (let c = 1; c <= size; c++) {
+    const r = owner[c] ?? 0;
+    const from = froms[r - 1];
+    const to = tos[c - 1];
+    if (from !== undefined && to !== undefined && weight(r, c) > 0) renaming.set(from, to);
+  }
+  return renaming;
+}
+
 /**
  * How two stretches' content tokens line up in order: `share`, the matched share of the longer one, and `core`, the
  * longest run matched without a gap. Names, values and on-screen text match exactly, and local names match when one
@@ -150,61 +238,35 @@ function align(scans: FileScan[], content: Content[], a: Occ, b: Occ): Match {
   const m = bTo - bFrom;
   const longer = Math.max(n, m);
   if (Math.min(n, m) < MIN_SUPPORT * longer || longer > MAX_CONTENT || longer === 0) return none;
-  const width = m + 1;
-  const table = new Uint16Array((n + 1) * width);
-  for (let i = 1; i <= n; i++) {
-    const code = A.codes[aFrom + i - 1];
-    for (let j = 1; j <= m; j++) {
-      table[i * width + j] =
-        code === B.codes[bFrom + j - 1]
-          ? (table[(i - 1) * width + j - 1] ?? 0) + 1
-          : Math.max(table[(i - 1) * width + j] ?? 0, table[i * width + j - 1] ?? 0);
-    }
+  const aCodes = A.codes.subarray(aFrom, aTo);
+  const bCodes = B.codes.subarray(bFrom, bTo);
+  const localNames = (scan: FileScan | undefined, c: Content, from: number, length: number): (string | undefined)[] =>
+    Array.from({ length }, (_, k) => {
+      const norm = scan?.tokens[c.tokens[from + k] ?? 0]?.norm;
+      return norm?.kind === 'local' ? norm.name : undefined;
+    });
+  const aNames = localNames(scans[a.file], A, aFrom, n);
+  const bNames = localNames(scans[b.file], B, bFrom, m);
+  // A first alignment lets any local name match any other, and counts how often each pair of names lines up.
+  const counts = new Map<string, Map<string, number>>();
+  for (const { i, j } of lcs(n, m, (i, j) => aCodes[i] === bCodes[j])) {
+    const from = aNames[i];
+    const to = bNames[j];
+    if (from === undefined || to === undefined) continue;
+    const row = counts.get(from) ?? new Map<string, number>();
+    row.set(to, (row.get(to) ?? 0) + 1);
+    counts.set(from, row);
   }
-  const localName = (scan: FileScan | undefined, c: Content, k: number): string | undefined => {
-    const norm = scan?.tokens[c.tokens[k] ?? 0]?.norm;
-    return norm?.kind === 'local' ? norm.name : undefined;
-  };
-  const renames = new Map<string, number>();
-  const steps: { rename: string | undefined; follows: boolean }[] = [];
-  let follows = true;
-  for (let i = n, j = m; i > 0 && j > 0; ) {
-    const here = table[i * width + j] ?? 0;
-    if (A.codes[aFrom + i - 1] === B.codes[bFrom + j - 1] && here === (table[(i - 1) * width + j - 1] ?? 0) + 1) {
-      const from = localName(scans[a.file], A, aFrom + i - 1);
-      const to = localName(scans[b.file], B, bFrom + j - 1);
-      const rename = from === undefined || to === undefined ? undefined : `${from}\u0000${to}`;
-      if (rename !== undefined) renames.set(rename, (renames.get(rename) ?? 0) + 1);
-      steps.push({ rename, follows });
-      follows = true;
-      i--;
-      j--;
-    } else {
-      follows = false;
-      if ((table[(i - 1) * width + j] ?? 0) >= (table[i * width + j - 1] ?? 0)) i--;
-      else j--;
-    }
-  }
-  const renamedFrom = new Set<string>();
-  const renamedTo = new Set<string>();
-  const consistent = new Set<string>();
-  for (const [pair] of [...renames].sort((x, y) => y[1] - x[1])) {
-    const [from = '', to = ''] = pair.split('\u0000');
-    if (renamedFrom.has(from) || renamedTo.has(to)) continue;
-    renamedFrom.add(from);
-    renamedTo.add(to);
-    consistent.add(pair);
-  }
-  let matched = 0;
+  // The second aligns the pair again with local names matching only under the best renaming those counts allow.
+  const renaming = bestRenaming(counts);
+  const steps = lcs(n, m, (i, j) => aCodes[i] === bCodes[j] && (aCodes[i] !== 0 || renaming.get(aNames[i] ?? '') === bNames[j]));
   let run = 0;
   let core = 0;
   for (const step of steps) {
-    const kept = step.rename === undefined || consistent.has(step.rename);
-    if (kept) matched++;
-    run = kept ? (step.follows ? run + 1 : 1) : 0;
+    run = step.follows ? run + 1 : 1;
     core = Math.max(core, run);
   }
-  return { share: matched / longer, core };
+  return { share: steps.length / longer, core };
 }
 
 function extend(a: Occ, b: Occ): Occ {
