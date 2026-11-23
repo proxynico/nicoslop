@@ -116,8 +116,8 @@ function span({ path, startLine, endLine }: Span): Span {
   return { path, startLine, endLine };
 }
 
-function describe(cluster: Cluster, index: number): string {
-  return `${index + 1}. ${kindName(cluster.kind)} copy, ${cluster.lines} lines, ${cluster.places.length} places`;
+function describe({ kind, lines }: Pick<Cluster, 'kind' | 'lines'>, places: number, index: number): string {
+  return `${index + 1}. ${kindName(kind)} copy, ${lines} lines, ${places} places`;
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -139,8 +139,11 @@ function appendByKind<T extends { cluster: Cluster }>(lines: string[], items: T[
 
 type Row = Span & { edited: boolean };
 
-/** Copy groups at the merge base that the change edits in some places and leaves alone in others. */
-function editedInPart(root: string, since: string, changes: FileChange[]): { cluster: Cluster; rows: Row[] }[] {
+/**
+ * Copy groups at the merge base that the change edits in some places and leaves alone in others. A copy whose file the
+ * change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
+ */
+function editedInPart(root: string, since: string, changes: FileChange[]): { cluster: Cluster; lines: number; rows: Row[] }[] {
   if (!changes.some((c) => c.oldPath !== null && c.hunks.length > 0)) return [];
   const byOld = new Map(changes.flatMap((c) => (c.oldPath === null ? [] : [[c.oldPath, c] as const])));
   return findClusters(scanAll(treeAt(root, since)), { loose: false }).flatMap((cluster) => {
@@ -155,7 +158,8 @@ function editedInPart(root: string, since: string, changes: FileChange[]): { clu
     });
     const edited = rows.filter((r) => r.edited);
     const untouched = rows.filter((r) => !r.edited);
-    return edited.length > 0 && untouched.length > 0 ? [{ cluster, rows: [...edited, ...untouched] }] : [];
+    const lines = Math.max(...rows.map((r) => r.endLine - r.startLine + 1));
+    return edited.length > 0 && untouched.length > 0 ? [{ cluster, lines, rows: [...edited, ...untouched] }] : [];
   });
 }
 
@@ -182,7 +186,7 @@ function runDiff(root: string, base: string): Report {
     base,
     files: scans.length,
     added: entries(false),
-    partial: partial.map(({ cluster, rows }) => ({ kind: cluster.kind, lines: cluster.lines, places: rows })),
+    partial: partial.map(({ cluster, lines, rows }) => ({ kind: cluster.kind, lines, places: rows })),
     loose: entries(true),
   };
   const found = added.some(({ cluster }) => !isLoose(cluster)) || partial.length > 0;
@@ -190,15 +194,15 @@ function runDiff(root: string, base: string): Report {
   if (added.length === 0 && partial.length === 0) return { text: `nicoslop: no copies in this change (${scope})`, json, found };
   const lines = [`nicoslop: ${scope}`];
   const addedEntry = ({ cluster, marked }: (typeof added)[number], index: number): string[] => [
-    describe(cluster, index),
+    describe(cluster, marked.length, index),
     ...marked.map(({ place, isNew }) => `   ${isNew ? 'new' : 'has'}  ${where(place)}`),
   ];
   const adds = added.filter(({ cluster }) => !isLoose(cluster));
   appendByKind(lines, adds, `${plural(adds.length, 'copy', 'copies')} this change adds. Reuse or merge each one:`, addedEntry);
   if (partial.length > 0) {
     lines.push('', `${plural(partial.length, 'copy group', 'copy groups')} this change edits in only some places. Update the others the same way, or merge them:`);
-    partial.forEach(({ cluster, rows }, index) => {
-      lines.push('', describe(cluster, index));
+    partial.forEach(({ cluster, lines: count, rows }, index) => {
+      lines.push('', describe({ kind: cluster.kind, lines: count }, rows.length, index));
       for (const row of rows) lines.push(`   ${row.edited ? 'edited   ' : 'unchanged'}  ${where(row)}`);
     });
   }
@@ -222,7 +226,7 @@ function runRepo(root: string, limit: number): Report {
     lines,
     clusters.slice(0, limit).map((cluster) => ({ cluster })),
     null,
-    ({ cluster }, index) => [describe(cluster, index), ...cluster.places.map((place) => `   ${where(place)}`)],
+    ({ cluster }, index) => [describe(cluster, cluster.places.length, index), ...cluster.places.map((place) => `   ${where(place)}`)],
   );
   return { text: lines.join('\n'), json, found: false };
 }
