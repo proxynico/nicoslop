@@ -49,7 +49,7 @@ Fix copy groups in kind order: every identical copy first, then every nearly ide
 
 ## Scope
 
-- Files come from `git ls-files` plus untracked files that `.gitignore` allows. Declaration files, minified files, `_generated/` and `node_modules/` folders, files over 1 MB, and files with a generated-code banner in their first 1,000 characters are skipped.
+- Files come from `git ls-files` plus untracked files that `.gitignore` allows. Declaration files, minified files, `_generated/` and `node_modules/` folders, files over 1 MB, and files whose opening comments carry a generated-code banner (`@generated`, `auto-generated` or `do not edit`) in their first 1,000 characters are skipped. A file that only mentions those words in its code, as nicoslop's own `git.ts` does, is scanned.
 - Tests are skipped (`*.test.*`, `*.spec.*`, `test/`, `tests/`, `__tests__/`, `e2e/`): repeated test cases are deliberate and drowned out every real copy.
 - The change check compares the working tree, uncommitted and untracked files included, with its merge base on `--base`, by default the remote's default branch (`origin/HEAD`), then the first of `origin/main`, `origin/master`, `main` and `master` that exists.
   - A copy is new when the change added at least half its lines; an edit inside an old copy is not a new copy.
