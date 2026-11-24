@@ -63,7 +63,7 @@ No credentials, no environment variables, no deployment target, no Preview. Prod
 
 ## Code Review Rules
 
-Rules for the automated reviewers, Codex and nicoreview. Their source is `rules/` in `proxynico/nicoreview`, and nicoreview's rules sync writes this section. When a task covers changing them, edit them there rather than here, so every repo stays in step.
+Rules for the automated reviewer, Codex. Their source is `rules/` in `proxynico/nicoreview`, whose rules sync writes this section. When a task covers changing them, edit them there rather than here, so every repo stays in step.
 
 Flag only problems that would give a user a wrong answer, lose or corrupt data, reach the wrong environment, leak a secret, let someone read or change data they shouldn't, let a broken change look healthy, or leave code copied as Flag 12 describes. For each finding, show the input or path in this PR that triggers it.
 
@@ -98,4 +98,4 @@ Formatting and lint belong to CI.
 10. New or stronger tests outside money and rate math, feeds other apps read, sign-in and access, and data imports and writes. Never ask for tests of wording, layout, styling, docs, or tooling.
 11. UI polish such as hover, focus rings, plurals, and transitions, unless it hides data or blocks a task.
 12. Formatting and lint, such as markdown language tags, unique headings, or trailing commas.
-13. The leak-scan step's commit range (the commits the event adds) and its handling of merge commits, while they match the standard for SUDx projects in `sudx-io/sudxhome`'s AGENTS.md. Do flag a change that makes the step scan fewer commits, skip merge-commit diffs, or pass without scanning.
+13. The leak-scan step's commit range (the commits the event adds) and its handling of merge commits, while they match the standard for SUDx projects in `sudx-io/sudxhome`'s repo-standard.md. Do flag a change that makes the step scan fewer commits, skip merge-commit diffs, or pass without scanning.
