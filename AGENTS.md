@@ -79,7 +79,7 @@ Flag only problems that would give a user a wrong answer, lose or corrupt data, 
 8. **Week, date, and year mistakes.** ISO week and year errors (week 53, weeks keyed without the year, the year-end crossover), Hong Kong versus UTC day boundaries, and day/month order in parsed dates.
 9. **Numbers that disagree on screen.** A total that doesn't equal its parts, the same figure rounded two ways, a label that shows a different number from the one saved, or a sum across groups that don't match.
 10. **Shared feed changes.** A change to a published field, ID format, or feed shape that doesn't update its readers, the schema version, or the contract doc. Internal renames are fine.
-11. **Docs and agent instructions.** In docs, skills, plans, and AGENTS.md, flag only an instruction that would write to production without approval, expose a secret, delete data, or run a command that fails.
+11. **Docs and agent instructions.** In docs, skills, plans, and AGENTS.md, flag only an instruction that would write to production without approval, expose a secret, delete data, run a command that fails, or let agents merge, spend, delete or send more without Nico.
 12. **Copied code.** A copy of five or more lines that this PR creates, of code the repo already has or of another stretch the PR adds, where one shared piece would do; and a fix this PR makes to one copy that the copies it leaves alone need too. Name every copy, and give the merge or the missing edit as the fix. Tests, generated code, code in another repository, and screens that differ only in their text can stay copied.
 
 ### Do not flag
@@ -98,4 +98,4 @@ Formatting and lint belong to CI.
 10. New or stronger tests outside money and rate math, feeds other apps read, sign-in and access, and data imports and writes. Never ask for tests of wording, layout, styling, docs, or tooling.
 11. UI polish such as hover, focus rings, plurals, and transitions, unless it hides data or blocks a task.
 12. Formatting and lint, such as markdown language tags, unique headings, or trailing commas.
-13. The leak-scan step's commit range (the commits the event adds) and its handling of merge commits, while they match the standard for SUDx projects in `sudx-io/sudxhome`'s repo-standard.md. Do flag a change that makes the step scan fewer commits, skip merge-commit diffs, or pass without scanning.
+13. The leak-scan step's commit range (the commits the event adds) and its handling of merge commits, while they match the rules for SUDx projects in `sudx-io/sudxhome`'s repo-rules.md. Do flag a change that makes the step scan fewer commits, skip merge-commit diffs, or pass without scanning.
