@@ -1,15 +1,52 @@
 # nicoslop
 
-Finds copied code in a git repository's TypeScript and JavaScript, so an AI agent reuses or merges it instead of writing it again.
+AI coding agents write the same code twice. They add a helper that already exists three files away, or fix a bug in one copy and leave the other copies alone. nicoslop finds those copies in a git repository's TypeScript and JavaScript, so the agent reuses or merges them before review.
 
-```sh
-bun install && bun link   # puts nicoslop on your PATH
-nicoslop                  # copies the current change adds, against the default branch
-nicoslop like src/a.ts:10-40   # code in the repo those lines repeat
-nicoslop repo             # the worst copy groups in the repo
-nicoslop page             # one HTML page of every copy group
+```console
+$ nicoslop repo --limit 1
+nicoslop: 4 copy groups in 27 files (0 identical, 1 nearly identical, 3 loosely similar); worst 1:
+
+1. nearly identical copy, 18 lines, 2 places
+   src/engines/native.ts:467-484
+   src/engines/native.ts:488-503
 ```
 
-It reports three kinds: identical copies, nearly identical copies (same code with different local names or values), and loosely similar ones. The check exits 1 when it finds identical or nearly identical copies, 0 when it finds none, and 2 when it can't run.
+## Install
 
-[AGENTS.md](AGENTS.md) says how agents use it and how the matching works.
+You need [Bun](https://bun.sh) and git.
+
+```sh
+git clone https://github.com/proxynico/nicoslop.git
+cd nicoslop
+bun install
+bun link
+```
+
+`bun link` puts `nicoslop` on your `PATH`. Run it from inside any repository.
+
+## Use it
+
+| Command | What it shows |
+| --- | --- |
+| `nicoslop` | The copies the current change adds, and the copy groups it edits in only some places. It compares against the default branch, or the branch `--base <ref>` names |
+| `nicoslop like <file>:<from>-<to>` | The code in the repository that those lines repeat. It also takes a whole file, a draft outside the repository, or `-` for code on stdin |
+| `nicoslop repo` | The worst copy groups in the working tree |
+| `nicoslop page` | One HTML page of every copy group on the default branch |
+
+Add `--json` to `nicoslop`, `like` or `repo` for a script.
+
+nicoslop sorts copies into three kinds:
+
+- **Identical:** the same code.
+- **Nearly identical:** the same code with different local names or values.
+- **Loosely similar:** shares at least half its names, values and text in order. Merge one only when the merged code is simpler than the copies.
+
+The change check and `like` exit with 1 when they find identical or nearly identical copies, and with 0 when they find none. Exit 2 means nicoslop couldn't run, so read it as no answer. nicoslop skips tests, generated files and declaration files.
+
+To scan code you don't trust, such as a pull request's checkout, start nicoslop in a trusted folder and pass `-C <checkout>` first. Bun reads `bunfig.toml` and `.env` from the folder it starts in, and either file could run the checkout's code.
+
+[AGENTS.md](AGENTS.md) holds the rules for agents that use nicoslop, how the matching works, and which files it scans.
+
+## License
+
+[MIT](LICENSE)
