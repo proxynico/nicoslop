@@ -1,4 +1,16 @@
-# nicoslop
+<p align="center">
+  <img src="assets/nicoslop-icon.svg" width="96" height="96" alt="nicoslop icon: two code cards with the same orange line on both">
+</p>
+
+<h1 align="center">nicoslop</h1>
+
+<p align="center"><b>Finds copied code in TypeScript and JavaScript, so AI agents reuse it instead of writing it again.</b></p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS and Linux"></a>
+  <a href="https://bun.sh"><img src="https://img.shields.io/badge/runs%20on-Bun-lightgrey" alt="Runs on Bun"></a>
+</p>
 
 AI coding agents write the same code twice. They add a helper that already exists three files away, or fix a bug in one copy and leave the other copies alone. nicoslop finds those copies in a git repository's TypeScript and JavaScript, so the agent reuses or merges them before review.
 
