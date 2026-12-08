@@ -106,18 +106,25 @@ export function revParse(root: string, rev: string): string {
 
 /** What the working tree changes since `since`, uncommitted and untracked files included. */
 export function changesSince(root: string, since: string): FileChange[] {
+  const diff = gitText(root, [
+    'diff', '--raw', '-z', '--patch', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--unified=0', '--find-renames', '--diff-filter=AMR', since,
+  ]);
+  const patchStart = diff.indexOf('\0\0');
   const changes: FileChange[] = [];
+  const records = diff.slice(0, patchStart).split('\0').values();
+  for (const header of records) {
+    if (!header) break;
+    const path = records.next().value;
+    const newPath = header.includes(' R') ? records.next().value : path;
+    if (path === undefined || newPath === undefined) throw new Error('incomplete git diff path record');
+    changes.push({ oldPath: header.endsWith(' A') ? null : path, newPath, hunks: [] });
+  }
+  const files = changes.values();
   let current: FileChange | undefined;
-  let oldPath: string | null = null;
-  for (const line of gitText(root, ['diff', '--no-color', '--no-ext-diff', '--unified=0', '--find-renames', '--diff-filter=AMR', since]).split('\n')) {
+  for (const line of diff.slice(patchStart + 2).split('\n')) {
     if (line.startsWith('diff --git ')) {
-      current = undefined;
-      oldPath = null;
-    } else if (line.startsWith('--- ')) {
-      oldPath = line.startsWith('--- a/') ? line.slice(6) : null;
-    } else if (line.startsWith('+++ b/')) {
-      current = { oldPath, newPath: line.slice(6), hunks: [] };
-      changes.push(current);
+      current = files.next().value;
+      if (!current) throw new Error('git diff returned a patch without a path record');
     } else if (current) {
       const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (hunk) {
@@ -130,6 +137,7 @@ export function changesSince(root: string, since: string): FileChange[] {
       }
     }
   }
+  if (!files.next().done) throw new Error('git diff omitted a patch for a path record');
   for (const path of gitText(root, ['ls-files', '-z', '--others', '--exclude-standard']).split('\0')) {
     if (path !== '') changes.push({ oldPath: null, newPath: path, hunks: [] });
   }
