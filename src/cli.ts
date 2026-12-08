@@ -143,15 +143,14 @@ type Row = Span & { edited: boolean };
  * Copy groups at the merge base that the change edits in some places and leaves alone in others. A copy whose file the
  * change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
  */
-function editedInPart(root: string, since: string, changes: FileChange[], scans: FileScan[]): { cluster: Cluster; lines: number; rows: Row[] }[] {
+function editedInPart(root: string, since: string, changes: FileChange[]): { cluster: Cluster; lines: number; rows: Row[] }[] {
   if (!changes.some((c) => c.oldPath !== null && c.hunks.length > 0)) return [];
-  const scannedPaths = new Set(scans.map((scan) => scan.path));
   const byOld = new Map(changes.flatMap((c) => (c.oldPath === null ? [] : [[c.oldPath, c] as const])));
   return findClusters(scanAll(treeAt(root, since)), { loose: false }).flatMap((cluster) => {
     const rows = cluster.places.flatMap((place): Row[] => {
       const change = byOld.get(place.path);
       const path = change?.newPath ?? place.path;
-      if (!scannedPaths.has(path)) return [];
+      if (!existsSync(join(root, path))) return [];
       const edited = editsWithin(change, place.startLine, place.endLine);
       const startLine = newLineOf(change, place.startLine);
       const endLine = Math.max(startLine, newLineOf(change, place.endLine));
@@ -174,7 +173,7 @@ function runDiff(root: string, base: string): Report {
     const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(byNew.get(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });
-  const partial = editedInPart(root, since, changes, scans);
+  const partial = editedInPart(root, since, changes);
   const entries = (loose: boolean): object[] =>
     added
       .filter(({ cluster }) => isLoose(cluster) === loose)
