@@ -4,7 +4,7 @@
 
 <h1 align="center">nicoslop</h1>
 
-<p align="center"><b>Finds copied code in TypeScript and JavaScript, so AI agents reuse it instead of writing it again.</b></p>
+<p align="center"><b>Finds copied TypeScript and JavaScript code.</b></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
@@ -12,7 +12,10 @@
   <a href="https://bun.sh"><img src="https://img.shields.io/badge/runs%20on-Bun-lightgrey" alt="Runs on Bun"></a>
 </p>
 
-AI coding agents write the same code twice. They add a helper that already exists three files away, or fix a bug in one copy and leave the other copies alone. nicoslop finds those copies in a git repository's TypeScript and JavaScript, so the agent reuses or merges them before review.
+
+AI coding agents sometimes write a helper that already exists, or fix one copy and leave its twin behind. nicoslop points to the matching lines so the author can reuse the code or finish the fix.
+
+In [setlist](https://github.com/proxynico/setlist/blob/331f00a0d1eabcebbf0c7227c3c9d445b41f2d7f/src/engines/native.ts#L467-L503), the two ranges below contain nearly identical code.
 
 ```console
 $ nicoslop repo --limit 1
@@ -25,7 +28,7 @@ nicoslop: 4 copy groups in 27 files (0 identical, 1 nearly identical, 3 loosely 
 
 ## Install
 
-You need [Bun](https://bun.sh) and git.
+Install [Bun](https://bun.sh) and Git, then link the command from a local clone.
 
 ```sh
 git clone https://github.com/proxynico/nicoslop.git
@@ -34,30 +37,32 @@ bun install
 bun link
 ```
 
-`bun link` puts `nicoslop` on your `PATH`. Run it from inside any repository.
+For a checkout you do not trust, start in a trusted directory and put `-C <checkout>` first. Bun loads configuration from its starting directory.
 
 ## Use it
 
-| Command | What it shows |
+| Command | What you get |
 | --- | --- |
-| `nicoslop` | The copies the current change adds, and the copy groups it edits in only some places. It compares against the default branch, or the branch `--base <ref>` names |
-| `nicoslop like <file>:<from>-<to>` | The code in the repository that those lines repeat. It also takes a whole file, a draft outside the repository, or `-` for code on stdin |
-| `nicoslop repo` | The worst copy groups in the working tree |
-| `nicoslop page` | One HTML page of every copy group on the default branch |
+| `nicoslop` | Copies the current change adds and groups it edits in only some places. The comparison includes uncommitted work and eligible untracked files. Use `--base <ref>` to choose the branch you compare with. |
+| `nicoslop like <file>:<from>-<to>` | Other code in the working tree that repeats those lines. You can also check a whole file, a draft outside the repository or standard input (`-`). |
+| `nicoslop repo` | Ranked copy groups in the working tree. Use `--limit <n>` for a longer list. |
+| `nicoslop page [<repo>...]` | An HTML report for people to browse. Fetch each repository first. The report uses the locally resolved default branch and links to that commit when the origin is on GitHub. The default file is `nicoslop/nicoslop-copies.html` under the system temporary directory. Choose another with `--out <file>`. |
 
-Add `--json` to `nicoslop`, `like` or `repo` for a script.
+The scanner skips tests, declaration files and generated code. It looks for stretches of code, so a short snippet can be too small to compare.
 
-nicoslop sorts copies into three kinds:
+### Reading results
 
-- **Identical:** the same code.
-- **Nearly identical:** the same code with different local names or values.
-- **Loosely similar:** shares at least half its names, values and text in order. Merge one only when the merged code is simpler than the copies.
+Identical copies match as written, ignoring formatting and comments. Nearly identical copies can differ in local names or values. Loosely similar copies share at least half their names, values and text in order. A loose match is a suggestion for the person reading the code.
 
-The change check and `like` exit with 1 when they find identical or nearly identical copies, and with 0 when they find none. Exit 2 means nicoslop couldn't run, so read it as no answer. nicoslop skips tests, generated files and declaration files.
+The change check and `like` exit 1 for an actionable finding, including a partly edited group in the change check. Exit 2 means the command failed and the result is unknown. Exit 0 can include loose matches. In `like`, “too small to compare” also exits 0 and means the input was insufficient. A successful `repo` or `page` run exits 0 even when it lists copies.
 
-To scan code you don't trust, such as a pull request's checkout, start nicoslop in a trusted folder and pass `-C <checkout>` first. Bun reads `bunfig.toml` and `.env` from the folder it starts in, and either file could run the checkout's code.
+Scripts can add `--json` to the change check, `like` or `repo`. The change check separates added copies (`added`), partly edited groups (`partial`) and loose matches (`loose`). For `like`, inspect `tooSmall` as well as `matches`.
 
-[AGENTS.md](AGENTS.md) holds the rules for agents that use nicoslop, how the matching works, and which files it scans.
+## Changing nicoslop
+
+Contributors change the scanner and its output in [src/](src/). Authors and reviewers read the terminal output. Scripts read JSON. The command writes the HTML report for people inspecting copies. Change the [command](src/cli.ts) for terminal or JSON output and the [renderer](src/page.ts) for the HTML page.
+
+Maintainers write this README for people installing the tool. [AGENTS.md](AGENTS.md) guides agents acting on findings and points contributors to the checks for a change. The automated review section comes from [nicoreview](https://github.com/proxynico/nicoreview/tree/main/rules).
 
 ## License
 
