@@ -14,7 +14,8 @@ export type SourceText = { path: string; text: string };
 export type Hunk = { oldStart: number; oldCount: number; newStart: number; newCount: number };
 
 /** One file the change adds or edits. `oldPath` is null for a file the merge base doesn't have. */
-export type FileChange = { oldPath: string | null; newPath: string; hunks: Hunk[] };
+type ChangedPath = { oldPath: string | null; newPath: string };
+export type FileChange = ChangedPath & { hunks: Hunk[] };
 
 export function git(root: string, args: string[], stdin?: string): Buffer {
   const result = Bun.spawnSync(['git', '-c', 'core.quotePath=false', ...args], {
@@ -61,9 +62,16 @@ export function workingTree(root: string): SourceText[] {
 
 /** Source files as committed at `rev`. */
 export function treeAt(root: string, rev: string): SourceText[] {
-  const paths = gitText(root, ['ls-tree', '-r', '-z', '--name-only', rev]).split('\0').filter(isSource).sort();
+  const blobs = new Map<string, string>();
+  for (const entry of gitText(root, ['ls-tree', '-r', '-z', rev]).split('\0')) {
+    const tab = entry.indexOf('\t');
+    const path = entry.slice(tab + 1);
+    const [, type, id] = entry.slice(0, tab).split(' ');
+    if (type === 'blob' && id && isSource(path)) blobs.set(path, id);
+  }
+  const paths = [...blobs.keys()].sort();
   if (paths.length === 0) return [];
-  const out = git(root, ['cat-file', '--batch'], paths.map((path) => `${rev}:${path}\n`).join(''));
+  const out = git(root, ['cat-file', '--batch'], paths.map((path) => blobs.get(path)).join('\n') + '\n');
   const files: SourceText[] = [];
   let offset = 0;
   for (const path of paths) {
@@ -105,35 +113,32 @@ export function revParse(root: string, rev: string): string {
 }
 
 /** What the working tree changes since `since`, uncommitted and untracked files included. */
-export function changesSince(root: string, since: string): FileChange[] {
-  const changes: FileChange[] = [];
-  let current: FileChange | undefined;
-  let oldPath: string | null = null;
-  for (const line of gitText(root, ['diff', '--no-color', '--no-ext-diff', '--unified=0', '--find-renames', '--diff-filter=AMR', since]).split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      current = undefined;
-      oldPath = null;
-    } else if (line.startsWith('--- ')) {
-      oldPath = line.startsWith('--- a/') ? line.slice(6) : null;
-    } else if (line.startsWith('+++ b/')) {
-      current = { oldPath, newPath: line.slice(6), hunks: [] };
-      changes.push(current);
-    } else if (current) {
-      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-      if (hunk) {
-        current.hunks.push({
-          oldStart: Number(hunk[1]),
-          oldCount: hunk[2] === undefined ? 1 : Number(hunk[2]),
-          newStart: Number(hunk[3]),
-          newCount: hunk[4] === undefined ? 1 : Number(hunk[4]),
-        });
-      }
-    }
+export function changedPathsSince(root: string, since: string): ChangedPath[] {
+  const changes: ChangedPath[] = [];
+  const fields = gitText(root, ['diff', '--name-status', '-z', '--find-renames', '--diff-filter=AMR', since]).split('\0').values();
+  for (const status of fields) {
+    if (!status) break;
+    const path = fields.next().value;
+    const newPath = status.startsWith('R') ? fields.next().value : path;
+    if (path === undefined || newPath === undefined) throw new Error('incomplete git diff path record');
+    changes.push({ oldPath: status === 'A' ? null : path, newPath });
   }
   for (const path of gitText(root, ['ls-files', '-z', '--others', '--exclude-standard']).split('\0')) {
-    if (path !== '') changes.push({ oldPath: null, newPath: path, hunks: [] });
+    if (path !== '') changes.push({ oldPath: null, newPath: path });
   }
   return changes;
+}
+
+export function lineHunks(root: string, since: string, oldPath: string, newPath: string): Hunk[] {
+  const patch = gitText(root, [
+    '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--unified=0', `${since}:${oldPath}`, '--', newPath,
+  ]);
+  return [...patch.matchAll(/(?:^|\n)@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/g)].map((hunk) => ({
+    oldStart: Number(hunk[1]),
+    oldCount: Number(hunk[2] ?? 1),
+    newStart: Number(hunk[3]),
+    newCount: Number(hunk[4] ?? 1),
+  }));
 }
 
 /** True when the change added at least half the lines in `startLine..endLine` of the new file: a pasted copy, not an edit to an old one. */

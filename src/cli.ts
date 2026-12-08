@@ -4,11 +4,12 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { type Cluster, findClusters, isLoose, kindName, MIN_LINES, MIN_LOOSE_LINES, type Place } from './clusters';
 import {
-  changesSince,
+  changedPathsSince,
   defaultBase,
   editsWithin,
   type FileChange,
   githubUrl,
+  lineHunks,
   mergeBase,
   mostlyAdded,
   newLineOf,
@@ -143,14 +144,14 @@ type Row = Span & { edited: boolean };
  * Copy groups at the merge base that the change edits in some places and leaves alone in others. A copy whose file the
  * change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
  */
-function editedInPart(root: string, since: string, changes: FileChange[]): { cluster: Cluster; lines: number; rows: Row[] }[] {
+function editedInPart(root: string, since: string, changes: FileChange[], scannedPaths: Set<string>): { cluster: Cluster; lines: number; rows: Row[] }[] {
   if (!changes.some((c) => c.oldPath !== null && c.hunks.length > 0)) return [];
   const byOld = new Map(changes.flatMap((c) => (c.oldPath === null ? [] : [[c.oldPath, c] as const])));
   return findClusters(scanAll(treeAt(root, since)), { loose: false }).flatMap((cluster) => {
     const rows = cluster.places.flatMap((place): Row[] => {
       const change = byOld.get(place.path);
       const path = change?.newPath ?? place.path;
-      if (!existsSync(join(root, path))) return [];
+      if (!scannedPaths.has(path)) return [];
       const edited = editsWithin(change, place.startLine, place.endLine);
       const startLine = newLineOf(change, place.startLine);
       const endLine = Math.max(startLine, newLineOf(change, place.endLine));
@@ -165,15 +166,21 @@ function editedInPart(root: string, since: string, changes: FileChange[]): { clu
 
 function runDiff(root: string, base: string): Report {
   const since = mergeBase(root, base);
-  const changes = changesSince(root, since);
-  if (changes.length === 0) return { text: `nicoslop: no changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
-  const byNew = new Map(changes.map((c) => [c.newPath, c]));
+  const paths = changedPathsSince(root, since);
+  if (paths.length === 0) return { text: `nicoslop: no changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
   const scans = scanAll(workingTree(root));
+  const scannedPaths = new Set(scans.map((scan) => scan.path));
+  const changes = paths.map(({ oldPath, newPath }) => ({
+    oldPath,
+    newPath,
+    hunks: oldPath !== null && scannedPaths.has(newPath) ? lineHunks(root, since, oldPath, newPath) : [],
+  }));
+  const byNew = new Map(changes.map((c) => [c.newPath, c]));
   const added = findClusters(scans).flatMap((cluster) => {
     const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(byNew.get(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });
-  const partial = editedInPart(root, since, changes);
+  const partial = editedInPart(root, since, changes, scannedPaths);
   const entries = (loose: boolean): object[] =>
     added
       .filter(({ cluster }) => isLoose(cluster) === loose)

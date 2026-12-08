@@ -23,7 +23,7 @@ Run the affected project’s checks and repeat the scan. Moving, splitting or re
 
 | What to check | How it is checked |
 | --- | --- |
-| TypeScript types, before each commit | Bun’s `check` script runs `typecheck`. Run `fleet offload bun run check` on Nico’s fleet or `bun run check` in a standalone checkout. |
+| Types and the change check, before each commit | Run `fleet offload bun run check` on Nico’s fleet or `bun run check` in a standalone checkout. This runs `typecheck` and the command’s regression test. |
 | A change to detection or output | Follow the [scanner checks](src/AGENTS.md#checking-a-change). The typecheck cannot establish which copies are found. |
 
 ## Environment
