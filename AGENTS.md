@@ -32,7 +32,7 @@ The command runs from a linked checkout. It needs no environment file or credent
 
 ## Publish
 
-On the final commit, use `sudxcontrol lane` as described in [sudxhome’s merge procedure](https://github.com/sudx-io/sudxhome/blob/main/merging.md). To verify an update on a machine, run its installed command after its linked checkout pulls `main`.
+On the final commit, use `sudxcontrol lane` as described in [sudxhome’s merge procedure](https://github.com/sudx-io/sudxhome/blob/main/approvals.md). To verify an update on a machine, run its installed command after its linked checkout pulls `main`.
 
 When refreshing Nico’s shared copy report, upload the result as `nicoslop-copies.html` to preserve the existing link.
 
