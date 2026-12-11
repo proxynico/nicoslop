@@ -6,7 +6,7 @@ nicoslop finds copied TypeScript and JavaScript. The [README](README.md) shows h
 
 - Scanning another author’s checkout? Start from a trusted folder with the [safe invocation](README.md#install).
 - Changing file selection, matching, output or the HTML report? Read [src/AGENTS.md](src/AGENTS.md).
-- Tracking issues? Use the [nicoslop Linear project](https://linear.app/sudx/project/nicoslop-cbfd5ede2f8b) for code work. For status and decisions in Notion, follow [sudxhome’s ownership guide](https://github.com/sudx-io/sudxhome/blob/main/AGENTS.md#information-ownership).
+- Tracking open code work? Add, move and close rows in Developer HQ's [Work](https://app.notion.com/p/433543c145f081b8a815cdcc7bedc3d9) tracker in Notion as sudxhome's [sudx-notion](https://github.com/sudx-io/sudxhome/blob/main/.agents/skills/sudx-notion/SKILL.md#a-work-row) skill says. For status and decisions, follow [sudxhome’s ownership guide](https://github.com/sudx-io/sudxhome/blob/main/AGENTS.md#information-ownership).
 - Changing the automated review rules below? Edit [their source](https://github.com/proxynico/nicoreview/tree/main/rules).
 
 ## Working rules
