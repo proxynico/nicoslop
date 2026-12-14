@@ -44,7 +44,7 @@ For a checkout you do not trust, start in a trusted directory and put `-C <check
 | Command | What you get |
 | --- | --- |
 | `nicoslop` | Copies the current change adds and groups it edits in only some places. The comparison includes uncommitted work and eligible untracked files. Use `--base <ref>` to choose the branch you compare with. |
-| `nicoslop like <file>:<from>-<to>` | Other code in the working tree that repeats those lines. You can also check a whole file, a draft outside the repository or standard input (`-`). |
+| `nicoslop like <file>:<from>-<to>` | Other code in the working tree that repeats those lines. You can also check a whole file, which includes copies inside it, a draft outside the repository or standard input (`-`). |
 | `nicoslop repo` | Ranked copy groups in the working tree. Use `--limit <n>` for a longer list. |
 | `nicoslop page [<repo>...]` | An HTML report for people to browse. Fetch each repository first. The report uses the locally resolved default branch and links to that commit when the origin is on GitHub. The default file is `nicoslop/nicoslop-copies.html` under the system temporary directory. Choose another with `--out <file>`. |
 

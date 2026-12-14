@@ -247,9 +247,12 @@ function align(scans: FileScan[], content: Content[], a: Occ, b: Occ): Match {
     });
   const aNames = localNames(scans[a.file], A, aFrom, n);
   const bNames = localNames(scans[b.file], B, bFrom, m);
-  // A first alignment lets any local name match any other, and counts how often each pair of names lines up.
+  // A first alignment lets any local name match any other, and counts how often each pair of names lines up. The
+  // second can only match fewer, so a pair this one already rules out stops here.
+  const loose = lcs(n, m, (i, j) => aCodes[i] === bCodes[j]);
+  if (loose.length < MIN_SUPPORT * longer) return none;
   const counts = new Map<string, Map<string, number>>();
-  for (const { i, j } of lcs(n, m, (i, j) => aCodes[i] === bCodes[j])) {
+  for (const { i, j } of loose) {
     const from = aNames[i];
     const to = bNames[j];
     if (from === undefined || to === undefined) continue;

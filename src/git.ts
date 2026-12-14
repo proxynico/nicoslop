@@ -14,7 +14,7 @@ export type SourceText = { path: string; text: string };
 export type Hunk = { oldStart: number; oldCount: number; newStart: number; newCount: number };
 
 /** One file the change adds or edits. `oldPath` is null for a file the merge base doesn't have. */
-type ChangedPath = { oldPath: string | null; newPath: string };
+export type ChangedPath = { oldPath: string | null; newPath: string };
 export type FileChange = ChangedPath & { hunks: Hunk[] };
 
 export function git(root: string, args: string[], stdin?: string): Buffer {
@@ -36,7 +36,7 @@ export function repoRoot(dir: string): string {
   return gitText(dir, ['rev-parse', '--show-toplevel']).trim();
 }
 
-function isSource(path: string): boolean {
+export function isSource(path: string): boolean {
   return SOURCE.test(path) && !SKIPPED.test(path) && !TESTS.test(path);
 }
 
@@ -112,7 +112,7 @@ export function revParse(root: string, rev: string): string {
   return gitText(root, ['rev-parse', rev]).trim();
 }
 
-/** What the working tree changes since `since`, uncommitted and untracked files included. */
+/** What the working tree adds or edits since `since`, uncommitted and untracked files included. */
 export function changedPathsSince(root: string, since: string): ChangedPath[] {
   const changes: ChangedPath[] = [];
   const fields = gitText(root, ['diff', '--name-status', '-z', '--find-renames', '--diff-filter=AMR', since]).split('\0').values();

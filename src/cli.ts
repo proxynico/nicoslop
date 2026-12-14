@@ -4,11 +4,13 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { type Cluster, findClusters, isLoose, kindName, MIN_LINES, MIN_LOOSE_LINES, type Place } from './clusters';
 import {
+  type ChangedPath,
   changedPathsSince,
   defaultBase,
   editsWithin,
   type FileChange,
   githubUrl,
+  isSource,
   lineHunks,
   mergeBase,
   mostlyAdded,
@@ -143,15 +145,17 @@ type Row = Span & { edited: boolean };
 /**
  * Copy groups at the merge base that the change edits in some places and leaves alone in others. A copy whose file the
  * change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
+ * Files the change leaves alone reuse their scan from `scans`.
  */
-function editedInPart(root: string, since: string, changes: FileChange[], scannedPaths: Set<string>): { cluster: Cluster; lines: number; rows: Row[] }[] {
-  if (!changes.some((c) => c.oldPath !== null && c.hunks.length > 0)) return [];
-  const byOld = new Map(changes.flatMap((c) => (c.oldPath === null ? [] : [[c.oldPath, c] as const])));
-  return findClusters(scanAll(treeAt(root, since)), { loose: false }).flatMap((cluster) => {
+function editedInPart(root: string, since: string, paths: ChangedPath[], changeAt: (newPath: string) => FileChange | undefined, scans: FileScan[]): { cluster: Cluster; lines: number; rows: Row[] }[] {
+  const scannedPaths = new Set(scans.map((scan) => scan.path));
+  if (!paths.some((p) => p.oldPath !== null && scannedPaths.has(p.newPath))) return [];
+  const newPathOf = new Map(paths.flatMap((p) => (p.oldPath === null ? [] : [[p.oldPath, p.newPath] as const])));
+  return findClusters(scanAll(treeAt(root, since), scans), { loose: false }).flatMap((cluster) => {
     const rows = cluster.places.flatMap((place): Row[] => {
-      const change = byOld.get(place.path);
-      const path = change?.newPath ?? place.path;
+      const path = newPathOf.get(place.path) ?? place.path;
       if (!scannedPaths.has(path)) return [];
+      const change = newPathOf.has(place.path) ? changeAt(path) : undefined;
       const edited = editsWithin(change, place.startLine, place.endLine);
       const startLine = newLineOf(change, place.startLine);
       const endLine = Math.max(startLine, newLineOf(change, place.endLine));
@@ -167,20 +171,27 @@ function editedInPart(root: string, since: string, changes: FileChange[], scanne
 function runDiff(root: string, base: string): Report {
   const since = mergeBase(root, base);
   const paths = changedPathsSince(root, since);
-  if (paths.length === 0) return { text: `nicoslop: no changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
+  if (!paths.some((p) => isSource(p.newPath))) return { text: `nicoslop: no code changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
   const scans = scanAll(workingTree(root));
   const scannedPaths = new Set(scans.map((scan) => scan.path));
-  const changes = paths.map(({ oldPath, newPath }) => ({
-    oldPath,
-    newPath,
-    hunks: oldPath !== null && scannedPaths.has(newPath) ? lineHunks(root, since, oldPath, newPath) : [],
-  }));
-  const byNew = new Map(changes.map((c) => [c.newPath, c]));
+  // Git's line changes are read only for the files a copy group reaches.
+  const byNew = new Map(paths.map((p) => [p.newPath, p]));
+  const changes = new Map<string, FileChange>();
+  const changeAt = (newPath: string): FileChange | undefined => {
+    const path = byNew.get(newPath);
+    if (!path) return undefined;
+    const known = changes.get(newPath);
+    if (known) return known;
+    const { oldPath } = path;
+    const change = { oldPath, newPath, hunks: oldPath !== null && scannedPaths.has(newPath) ? lineHunks(root, since, oldPath, newPath) : [] };
+    changes.set(newPath, change);
+    return change;
+  };
   const added = findClusters(scans).flatMap((cluster) => {
-    const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(byNew.get(place.path), place.startLine, place.endLine) }));
+    const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changeAt(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });
-  const partial = editedInPart(root, since, changes, scannedPaths);
+  const partial = editedInPart(root, since, paths, changeAt, scans);
   const entries = (loose: boolean): object[] =>
     added
       .filter(({ cluster }) => isLoose(cluster) === loose)
@@ -313,10 +324,17 @@ function runLike(root: string, target: string): Report {
   const length = (p: Span): number => p.endLine - p.startLine + 1;
   const matches: { cluster: Cluster; lines: number; yours: Span[]; theirs: Span[]; reaches: Reach[] }[] = [];
   for (const cluster of findClusters(scans, { keepCovered: true })) {
-    const yours = [...new Map(cluster.places.filter(isYours).flatMap(shown).map((p) => [`${p.startLine}-${p.endLine}`, p])).values()].filter(
+    let mine = cluster.places.filter(isYours);
+    let places = cluster.places.filter(isTheirs);
+    // A whole file or a wide range can hold every copy: the first is yours and the others repeat it.
+    if (inRepo && places.length === 0) {
+      const [first, ...rest] = mine.toSorted((a, b) => a.startLine - b.startLine);
+      mine = first ? [first] : [];
+      places = rest;
+    }
+    const yours = [...new Map(mine.flatMap(shown).map((p) => [`${p.startLine}-${p.endLine}`, p])).values()].filter(
       (p) => !isLoose(cluster) || length(p) >= MIN_LOOSE_LINES,
     );
-    const places = cluster.places.filter(isTheirs);
     if (yours.length === 0 || places.length === 0) continue;
     // Counted from the lines shown, so a draft's wrapper adds none.
     const lines = Math.max(...[...yours, ...places].map(length));

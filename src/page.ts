@@ -65,8 +65,19 @@ function group(repo: RepoReport, cluster: Cluster, index: number, slug: string):
   return `<details class="grp" id="${slug}-${index + 1}"><summary><span class="sq ${cluster.kind}"></span><b>#${index + 1} ${kindName(cluster.kind)} copy</b> · ${cluster.lines} lines · ${cluster.places.length} places<span class="first">${esc(cluster.places[0]?.path ?? '')}</span></summary><ol class="copies">${copies}</ol></details>`;
 }
 
-function section(repo: RepoReport): string {
-  const slug = repo.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+/** One anchor per repo. A repeated name gets `_2` and on, which no name or group anchor can produce. */
+function slugs(repos: RepoReport[]): string[] {
+  const used = new Set<string>();
+  return repos.map((repo) => {
+    const base = repo.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+    let slug = base;
+    for (let n = 2; used.has(slug); n++) slug = `${base}_${n}`;
+    used.add(slug);
+    return slug;
+  });
+}
+
+function section(repo: RepoReport, slug: string): string {
   const tiles = repo.clusters
     .map((c, i) => `<a class="tile ${c.kind}" href="#${slug}-${i + 1}" title="${kindName(c.kind)} copy, ${c.lines} lines, ${c.places.length} places">${i + 1}</a>`)
     .join('');
@@ -78,11 +89,11 @@ export function renderPage(repos: RepoReport[], generated: Date): string {
   const all = repos.flatMap((r) => r.clusters);
   const count = (kind: Cluster['kind']): number => all.filter((c) => c.kind === kind).length;
   const max = Math.max(1, ...repos.map((r) => r.clusters.length));
+  const anchors = slugs(repos);
   const bars = repos
-    .map((r) => {
+    .map((r, i) => {
       const width = (kind: Cluster['kind']): string => `width:${(r.clusters.filter((c) => c.kind === kind).length / max) * 100}%`;
-      const slug = r.name.replace(/[^a-z0-9]+/gi, '-').toLowerCase();
-      return `<li><a class="bar" href="#${slug}"><span class="bn">${esc(r.name)}</span><span class="track"><span class="identical" style="${width('identical')}"></span><span class="nearly_identical" style="${width('nearly_identical')}"></span><span class="loosely_similar" style="${width('loosely_similar')}"></span></span><span class="bv">${r.clusters.length}</span></a></li>`;
+      return `<li><a class="bar" href="#${anchors[i]}"><span class="bn">${esc(r.name)}</span><span class="track"><span class="identical" style="${width('identical')}"></span><span class="nearly_identical" style="${width('nearly_identical')}"></span><span class="loosely_similar" style="${width('loosely_similar')}"></span></span><span class="bv">${r.clusters.length}</span></a></li>`;
     })
     .join('');
   const date = generated.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
@@ -106,16 +117,19 @@ ul,ol{list-style:none;margin:0;padding:0}.bar{display:grid;grid-template-columns
 pre{margin:4px 0 0;padding:8px 10px;background:#111;border:1px solid var(--line);border-radius:8px;overflow-x:auto;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d1d1d6}
 mark{background:rgb(255 214 10 / 25%);color:var(--yellow);border-radius:2px}.more{display:block;color:var(--mute);margin-top:2px}
 details.list>summary{cursor:pointer;font-size:12px;color:var(--mute);margin:2px 0 4px}details.src{margin-top:28px;font-size:12px;color:var(--mute)}
+@media(max-width:600px){pre{white-space:pre-wrap;overflow-wrap:anywhere}}
+@media(pointer:coarse){.tiles{grid-template-columns:repeat(auto-fill,minmax(44px,1fr))}.tile{height:44px}.grp summary,details.list>summary{padding:12px 0}}
 </style></head><body><main>
 <h1>${esc(title)}</h1>
-<p class="sub">Each repo's default branch, ${esc(date)}. Tests and generated files left out. Tap a number to open its copies.</p>
+<p class="sub">Each repo's default branch, ${esc(date)}. Tests and generated files left out.</p>
 <div class="nums"><div><div class="n">${all.length}</div><div class="nl">copy groups</div></div><div><div class="n">${count('identical')}</div><div class="nl">identical copies</div></div><div><div class="n">${count('nearly_identical')}</div><div class="nl">nearly identical copies</div></div><div><div class="n">${count('loosely_similar')}</div><div class="nl">loosely similar copies</div></div></div>
 ${repos.length > 1 ? `<ul>${bars}</ul>` : ''}
 <div class="legend"><span><i class="identical"></i>identical copy</span><span><i class="nearly_identical"></i>nearly identical copy: names or values differ</span><span><i class="loosely_similar"></i>loosely similar copy: shares half its code, listed last; merge only when simpler</span><span><i style="background:rgb(255 214 10 / 45%)"></i>differs between copies</span></div>
-${repos.map(section).join('')}
+${repos.map((r, i) => section(r, anchors[i] ?? '')).join('')}
 <details class="src"><summary>Source</summary><p>nicoslop page, reading each repo's committed default branch (not its working tree), ranked by copied size times extra copies, loosely similar groups last. Links open the exact lines at that commit on GitHub.</p></details>
 </main><script>
 function openTarget(){var el=document.getElementById(location.hash.slice(1));if(!el||el.tagName!=='DETAILS')return;for(var d=el;d;d=d.parentElement)if(d.tagName==='DETAILS')d.open=true;el.scrollIntoView();}
 window.addEventListener('hashchange',openTarget);openTarget();
+document.addEventListener('click',function(e){var a=e.target.closest('a[href^="#"]');if(a&&a.hash===location.hash)openTarget();});
 </script></body></html>`;
 }

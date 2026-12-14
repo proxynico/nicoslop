@@ -17,6 +17,7 @@ export type Window = {
 
 export type FileScan = {
   path: string;
+  text: string;
   /** Names declared inside functions and blocks, which a nearly identical copy may rename. */
   locals: ReadonlySet<string>;
   /** Names the file imports or declares at its top level. */
@@ -133,9 +134,15 @@ function isFixedName(id: ts.Identifier): boolean {
 
 const DATA_KEYWORDS = new Set([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword]);
 
-/** Names and keywords; a stretch with none of them is plain data, such as a table of strings. */
+/**
+ * Names, keywords and the parts of a function, operation or condition. A stretch with none of them is plain data,
+ * such as a table of strings or of records whose keys repeat.
+ */
 function isCode(node: ts.Node): boolean {
+  const parent = node.parent;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
   if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return true;
+  if (ts.isArrowFunction(parent) || ts.isBinaryExpression(parent) || ts.isConditionalExpression(parent)) return true;
   return node.kind >= ts.SyntaxKind.FirstKeyword && node.kind <= ts.SyntaxKind.LastKeyword && !DATA_KEYWORDS.has(node.kind);
 }
 
@@ -217,9 +224,13 @@ export function exactText(tokens: Token[], start: number, end: number): string {
     .join('\u0001');
 }
 
-type ScanInput = { path: string; text: string; nextList: () => number; assumed: ReadonlySet<string> };
+// Lists are numbered across every scan, so windows from different files never share a list, even when one
+// file's scan is reused next to fresh ones.
+let lists = 0;
 
-export function scanFile({ path, text, nextList, assumed }: ScanInput): FileScan {
+type ScanInput = { path: string; text: string; assumed: ReadonlySet<string> };
+
+function scanFile({ path, text, assumed }: ScanInput): FileScan {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
   const { locals, topLevel } = declaredNames(sf, assumed);
   const tokens = collectTokens(sf, locals);
@@ -229,7 +240,7 @@ export function scanFile({ path, text, nextList, assumed }: ScanInput): FileScan
 
   const addSegment = (items: ts.Node[]): void => {
     if (items.length === 0) return;
-    const list = nextList();
+    const list = lists++;
     const starts = items.map((item) => firstTokenAtOrAfter(tokens, item.getStart(sf)));
     const ends = items.map((item) => firstTokenAtOrAfter(tokens, item.end));
     let last = 0;
@@ -260,7 +271,7 @@ export function scanFile({ path, text, nextList, assumed }: ScanInput): FileScan
   };
   visit(sf);
 
-  return { path, locals, topLevel, tokens, lineStarts: sf.getLineStarts(), windows };
+  return { path, text, locals, topLevel, tokens, lineStarts: sf.getLineStarts(), windows };
 }
 
 export function lineOf(scan: FileScan, pos: number): number {
@@ -276,9 +287,13 @@ export function lineOf(scan: FileScan, pos: number): number {
 
 type Source = { path: string; text: string };
 
-/** Scans every file, numbering lists across the whole set so windows from different files never share a list. */
-export function scanAll(files: readonly Source[]): FileScan[] {
-  return scanWithDrafts(files, []);
+/** Scans every file, reusing a scan from `reuse` when its path and text are the same. */
+export function scanAll(files: readonly Source[], reuse: readonly FileScan[] = []): FileScan[] {
+  const known = new Map(reuse.map((scan) => [scan.path, scan]));
+  return files.map(({ path, text }) => {
+    const scan = known.get(path);
+    return scan?.text === text ? scan : scanFile({ path, text, assumed: new Set() });
+  });
 }
 
 /**
@@ -293,9 +308,7 @@ export type Assume = 'none' | 'likely' | 'all';
  * under each choice and keep every match.
  */
 export function scanWithDrafts(files: readonly Source[], drafts: readonly (Source & { assume: Assume })[]): FileScan[] {
-  let list = 0;
-  const nextList = (): number => list++;
-  const scans = files.map(({ path, text }) => scanFile({ path, text, nextList, assumed: new Set() }));
+  const scans = scanAll(files);
   if (drafts.length === 0) return scans;
   const count = (names: (scan: FileScan) => ReadonlySet<string>): Map<string, number> => {
     const counts = new Map<string, number>();
@@ -309,5 +322,5 @@ export function scanWithDrafts(files: readonly Source[], drafts: readonly (Sourc
     likely: new Set([...locals].filter(([name, n]) => n > (top.get(name) ?? 0)).map(([name]) => name)),
     all: new Set(locals.keys()),
   };
-  return [...scans, ...drafts.map(({ path, text, assume }) => scanFile({ path, text, nextList, assumed: assumed[assume] }))];
+  return [...scans, ...drafts.map(({ path, text, assume }) => scanFile({ path, text, assumed: assumed[assume] }))];
 }
