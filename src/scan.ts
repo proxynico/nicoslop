@@ -1,6 +1,6 @@
 import type TS from 'typescript';
 import type { SourceText } from './git';
-import { CONTENT, LOCAL, type Scan, SYNTAX, type Window } from './saved';
+import { CONTENT, countBefore, LOCAL, type Scan, SYNTAX, type Window } from './saved';
 import { ts } from './parser';
 
 const MIN_TOKENS = 60;
@@ -168,17 +168,6 @@ function listsOf(node: TS.Node): readonly TS.Node[] | undefined {
   return undefined;
 }
 
-function firstTokenAtOrAfter(tokens: Token[], pos: number): number {
-  let low = 0;
-  let high = tokens.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if ((tokens[mid]?.start ?? Infinity) < pos) low = mid + 1;
-    else high = mid;
-  }
-  return low;
-}
-
 function normText(tokens: Token[], start: number, end: number): string {
   const renames = new Map<string, number>();
   const parts: string[] = [];
@@ -204,6 +193,7 @@ export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
   const { locals, topLevel } = declaredNames(sf, assumed);
   const tokens = collectTokens(sf, locals);
+  const starts = Uint32Array.from(tokens, (token) => token.start);
   const windows: Window[] = [];
   let lists = 0;
   const codeBefore = [0];
@@ -212,11 +202,11 @@ export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string
   const addSegment = (items: TS.Node[]): void => {
     if (items.length === 0) return;
     const list = lists++;
-    const starts = items.map((item) => firstTokenAtOrAfter(tokens, item.getStart(sf)));
-    const ends = items.map((item) => firstTokenAtOrAfter(tokens, item.end));
+    const firsts = items.map((item) => countBefore(starts, item.getStart(sf)));
+    const ends = items.map((item) => countBefore(starts, item.end));
     let last = 0;
     for (let first = 0; first < items.length; first++) {
-      const tokenStart = starts[first] ?? 0;
+      const tokenStart = firsts[first] ?? 0;
       if (last < first) last = first;
       while (last < items.length && (ends[last] ?? 0) - tokenStart < MIN_TOKENS) last++;
       if (last >= items.length) break;
@@ -245,7 +235,7 @@ export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string
   return {
     locals,
     topLevel,
-    starts: Uint32Array.from(tokens, (token) => token.start),
+    starts,
     ends: Uint32Array.from(tokens, (token) => token.end),
     kinds: Uint8Array.from(tokens, (token) => (token.norm.kind === 'local' ? LOCAL : token.isContent ? CONTENT : SYNTAX)),
     lineStarts: Uint32Array.from(sf.getLineStarts()),

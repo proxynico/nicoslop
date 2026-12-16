@@ -145,6 +145,9 @@ function appendByKind<T extends { cluster: Cluster }>(lines: string[], items: T[
 
 type Row = Span & { edited: boolean };
 
+/** Git processes that read line changes side by side, so a huge branch stays inside a shell's open-file limit. */
+const GIT_AT_ONCE = 8;
+
 /**
  * Copy groups at the merge base, `before`, that the change edits in some places and leaves alone in others. A copy whose
  * file the change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
@@ -186,16 +189,15 @@ async function runDiff(scan: Scanner, root: string, base: string, since: string)
   // Git's line changes are read only for the files a copy group reaches.
   const pathsIn = (groups: Cluster[]): string[] => groups.flatMap((cluster) => cluster.places.map((place) => place.path));
   const reached = new Set([...pathsIn(clusters), ...pathsIn(before).map((path) => newPathOf.get(path) ?? path)]);
-  const changes = new Map(
-    await Promise.all(
-      [...byNew.values()]
-        .filter(({ newPath }) => reached.has(newPath))
-        .map(async ({ oldPath, newPath }): Promise<[string, FileChange]> => {
-          const hunks = oldPath !== null && scannedPaths.has(newPath) ? await lineHunks(root, since, oldPath, newPath) : [];
-          return [newPath, { oldPath, newPath, hunks }];
-        }),
-    ),
-  );
+  const changes = new Map<string, FileChange>();
+  const toRead = [...byNew.values()].filter(({ newPath }) => reached.has(newPath)).values();
+  const read = async (): Promise<void> => {
+    for (const { oldPath, newPath } of toRead) {
+      const hunks = oldPath !== null && scannedPaths.has(newPath) ? await lineHunks(root, since, oldPath, newPath) : [];
+      changes.set(newPath, { oldPath, newPath, hunks });
+    }
+  };
+  await Promise.all(Array.from({ length: GIT_AT_ONCE }, read));
   const added = clusters.flatMap((cluster) => {
     const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changes.get(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];

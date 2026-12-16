@@ -41,15 +41,20 @@ export function tokenText({ text, starts, ends }: FileScan, token: number): stri
   return text.slice(starts[token], ends[token]);
 }
 
-export function lineOf({ lineStarts }: FileScan, pos: number): number {
+/** How many of the `sorted` positions come before `pos`. */
+export function countBefore(sorted: Uint32Array, pos: number): number {
   let low = 0;
-  let high = lineStarts.length;
+  let high = sorted.length;
   while (low < high) {
     const mid = (low + high) >> 1;
-    if ((lineStarts[mid] ?? Infinity) <= pos) low = mid + 1;
+    if ((sorted[mid] ?? Infinity) < pos) low = mid + 1;
     else high = mid;
   }
   return low;
+}
+
+export function lineOf({ lineStarts }: FileScan, pos: number): number {
+  return countBefore(lineStarts, pos + 1);
 }
 
 /** Scans `files`, each a pure function of its text, file type and `assumed` names. */

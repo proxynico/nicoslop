@@ -50,6 +50,8 @@ For a checkout you do not trust, start in a trusted directory and put `-C <check
 
 The scanner skips tests, declaration files and generated code. It looks for stretches of code, so a short snippet can be too small to compare.
 
+nicoslop saves each file's scan under the system temporary directory and reuses it only while the file's text is the same. You can delete the saved scans at any time.
+
 ### Reading results
 
 Identical copies match as written, ignoring formatting and comments. Nearly identical copies can differ in local names or values. Loosely similar copies share at least half their names, values and text in order. A loose match is a suggestion for the person reading the code.
