@@ -85,19 +85,31 @@ function signatures(content: Content[], units: Occ[]): Int32Array {
     }),
   );
   const sig = new Int32Array(units.length * hashes);
+  const leastAt = new Int32Array(hashes);
+  let previous = { file: -1, from: 0, end: 0 };
   units.forEach((unit, n) => {
     const own = shingles[unit.file] ?? new Int32Array();
     const { from, to } = bounds(content, unit);
+    const end = to - SHINGLE + 1;
+    // Neighbouring windows overlap, so a minimum still inside this one only needs comparing with the shingles after it.
+    const overlaps = previous.file === unit.file && previous.from <= from && from <= previous.end && previous.end <= end;
     // Whole 32-bit numbers with the top bit flipped compare in the same order as unsigned ones, and far faster.
     for (let j = 0; j < hashes; j++) {
       const seed = seeds[j] ?? 0;
-      let least = 0x7fffffff;
-      for (let i = from; i <= to - SHINGLE; i++) {
+      const holds = overlaps && (leastAt[j] ?? 0) >= from;
+      let least = holds ? (sig[(n - 1) * hashes + j] ?? 0) ^ 0x80000000 : 0x7fffffff;
+      let at = holds ? (leastAt[j] ?? 0) : from;
+      for (let i = holds ? previous.end : from; i < end; i++) {
         const value = mix((own[i] ?? 0) ^ seed) ^ 0x80000000;
-        if (value < least) least = value;
+        if (value < least) {
+          least = value;
+          at = i;
+        }
       }
       sig[n * hashes + j] = least ^ 0x80000000;
+      leastAt[j] = at;
     }
+    previous = { file: unit.file, from, end };
   });
   return sig;
 }
