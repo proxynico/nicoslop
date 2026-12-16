@@ -4,23 +4,28 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { type Cluster, findClusters, isLoose, kindName, MIN_LOOSE_LINES, type Place } from './clusters';
 import {
+  blobsAt,
+  byPath,
+  type ChangedPath,
   changedPathsSince,
   currentLines,
   defaultBase,
   type FileChange,
   githubUrl,
+  isBlob,
   isSource,
   lineHunks,
+  listFiles,
   mergeBase,
   mostlyAdded,
-  repoRoot,
+  readBlobs,
+  readSources,
+  repoAt,
   revParse,
   type SourceText,
-  treeAt,
-  workingTree,
 } from './git';
 import { renderPage, type RepoReport } from './page';
-import { type Assume, type FileScan, lineOf, MIN_LINES, MIN_TOKENS, scanAll, scanWithDrafts, tokensOnLines } from './scan';
+import { type Assume, type FileScan, lineOf, loadParser, MIN_LINES, MIN_TOKENS, type Scanner, scanWithDrafts, tokensOnLines, withScanner } from './saved';
 
 const USAGE = `nicoslop finds copied code in a git repository's TypeScript and JavaScript.
 
@@ -140,49 +145,60 @@ function appendByKind<T extends { cluster: Cluster }>(lines: string[], items: T[
 
 type Row = Span & { edited: boolean };
 
-function runDiff(root: string, base: string): Report {
-  const since = mergeBase(root, base);
-  const paths = changedPathsSince(root, since);
+/** Git processes that read line changes side by side, so a huge branch stays inside a shell's open-file limit. */
+const GIT_AT_ONCE = 8;
+
+async function runDiff(scan: Scanner, root: string, base: string, since: string): Promise<Report> {
+  const [{ paths: listed, untracked }, edits, blobs] = await Promise.all([listFiles(root), changedPathsSince(root, since), blobsAt(root, since)]);
+  const paths = [...edits, ...untracked.map((newPath): ChangedPath => ({ oldPath: null, newPath }))];
   if (!paths.some((p) => isSource(p.newPath))) return { text: `nicoslop: no code changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
-  const scans = scanAll(workingTree(root));
-  const current = new Map(scans.map((scan) => [scan.path, scan]));
+  const tree = readSources(root, listed);
+  const textAt = new Map(tree.map((file) => [file.path, file.text]));
   const newPathOf = new Map<string, string>();
   for (const { oldPath, newPath } of paths) {
-    if (oldPath !== null && current.has(newPath)) newPathOf.set(oldPath, newPath);
+    if (oldPath !== null && textAt.has(newPath)) newPathOf.set(oldPath, newPath);
   }
-  const before = newPathOf.size ? scanAll(treeAt(root, since), scans) : [];
+  // A file still as committed gives its own old text, and Git reads the rest while the working tree is scanned.
+  const oldBlobs = newPathOf.size ? blobs : [];
+  const kept = new Set(oldBlobs.filter((blob) => !newPathOf.has(blob.path) && isBlob(textAt.get(blob.path) ?? '', blob)).map((blob) => blob.path));
+  const replaced = readBlobs(root, oldBlobs.filter(({ path }) => !kept.has(path)));
+  const scans = scan(tree);
+  const before = scan([...tree.filter(({ path }) => kept.has(path)), ...(await replaced)].sort(byPath));
+  const current = new Map(scans.map((scan) => [scan.path, scan]));
   const previous = new Map(before.map((scan) => [scan.path, scan]));
-  // Git's line changes are read only for the files a copy group reaches.
   const byNew = new Map(paths.map((p) => [p.newPath, p]));
+  const clusters = findClusters(scans, { looseTouching: (path) => byNew.has(path) });
+  const oldClusters = findClusters(before, { loose: false });
+  // Git's line changes are read only for the files a copy group reaches.
+  const pathsIn = (groups: Cluster[]): string[] => groups.flatMap((cluster) => cluster.places.map((place) => place.path));
+  const reached = new Set([...pathsIn(clusters), ...pathsIn(oldClusters).map((path) => newPathOf.get(path) ?? path)]);
   const changes = new Map<string, FileChange>();
-  const changeAt = (newPath: string): FileChange | undefined => {
-    const path = byNew.get(newPath);
-    const after = current.get(newPath);
-    if (!path || !after) return undefined;
-    const known = changes.get(newPath);
-    if (known) return known;
-    const { oldPath } = path;
-    const hunks = oldPath === null ? [] : lineHunks(root, since, oldPath, previous.get(oldPath), after);
-    const change = { oldPath, after, hunks };
-    changes.set(newPath, change);
-    return change;
+  const toRead = [...byNew.values()].filter(({ newPath }) => reached.has(newPath)).values();
+  const read = async (): Promise<void> => {
+    for (const { oldPath, newPath } of toRead) {
+      const after = current.get(newPath);
+      if (!after) continue;
+      const hunks = oldPath === null ? [] : await lineHunks(root, since, oldPath, previous.get(oldPath), after);
+      changes.set(newPath, { oldPath, after, hunks });
+    }
   };
-  const added = findClusters(scans).flatMap((cluster) => {
-    const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changeAt(place.path), place.startLine, place.endLine) }));
+  await Promise.all(Array.from({ length: GIT_AT_ONCE }, read));
+  const added = clusters.flatMap((cluster) => {
+    const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changes.get(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });
-  const partial = findClusters(before, { loose: false }).flatMap((cluster) => {
+  const partial = oldClusters.flatMap((cluster) => {
     const rows = cluster.places.flatMap((place): Row[] => {
       const path = newPathOf.get(place.path) ?? place.path;
       const scan = current.get(path);
       if (!scan) return [];
-      const change = newPathOf.has(place.path) ? changeAt(path) : undefined;
+      const change = newPathOf.has(place.path) ? changes.get(path) : undefined;
       const lines = currentLines(change, place.startLine, place.endLine);
       if (!lines) return [];
       if (lines.edited) {
         // A shortened calculation or condition still needs review, even below the new-copy minimum.
-        const remaining = tokensOnLines(scan, lines.startLine, lines.endLine - lines.startLine + 1);
-        if (remaining.length < MIN_TOKENS && remaining.length * 2 < place.tokens.length && !remaining.some((t) => t.isOperation)) return [];
+        const { from, to } = tokensOnLines(scan, lines.startLine, lines.endLine - lines.startLine + 1);
+        if (to - from < MIN_TOKENS && (to - from) * 2 < place.tokens.length && !scan.operations.subarray(from, to).includes(1)) return [];
       }
       return [{ path, ...lines }];
     });
@@ -228,8 +244,8 @@ function runDiff(root: string, base: string): Report {
   return { text: lines.join('\n'), json, found };
 }
 
-function runRepo(root: string, limit: number): Report {
-  const scans = scanAll(workingTree(root));
+async function runRepo(scan: Scanner, root: string, limit: number): Promise<Report> {
+  const scans = scan(readSources(root, (await listFiles(root)).paths));
   const clusters = findClusters(scans);
   const count = (kind: Cluster['kind']): number => clusters.filter((c) => c.kind === kind).length;
   const json = {
@@ -266,9 +282,9 @@ function parseTarget(target: string): { file: string; from: number | null; to: n
  * function and inside an object literal, so top-level code, a function body's statements and a fragment of
  * properties each parse the way the repo's copy does.
  */
-function runLike(root: string, target: string): Report {
+async function runLike(scan: Scanner, root: string, target: string): Promise<Report> {
   const { file, from, to } = parseTarget(target);
-  const tree = workingTree(root);
+  const tree = readSources(root, (await listFiles(root)).paths);
   const rel = file === '-' ? null : relative(realpathSync(root), realpathSync(resolve(file)));
   const inRepo = rel !== null && tree.some((f) => f.path === rel);
   const label = inRepo ? rel : file === '-' ? '(stdin)' : file;
@@ -296,15 +312,13 @@ function runLike(root: string, target: string): Report {
   }
   const query = (path: string): Span => ({ path, startLine: from ?? 1, endLine: to ?? Number.MAX_SAFE_INTEGER });
 
-  const scans = scanWithDrafts(tree, drafts);
+  const scans = scanWithDrafts(scan, tree, drafts);
   const scanOf = new Map(scans.map((scan) => [scan.path, scan]));
   // The extra function or object helps the parser, but contributes no evidence of a match.
   for (const [path, { from, to }] of draftText) {
     const scan = scanOf.get(path);
     if (!scan) continue;
-    scan.windows = scan.windows.filter(({ tokenStart, tokenEnd }) =>
-      (scan.tokens[tokenStart]?.start ?? 0) >= from && (scan.tokens[tokenEnd - 1]?.end ?? Infinity) <= to,
-    );
+    scan.windows = scan.windows.filter(({ tokenStart, tokenEnd }) => (scan.starts[tokenStart] ?? 0) >= from && (scan.ends[tokenEnd - 1] ?? Infinity) <= to);
   }
   // A copy is yours when some of its code, not just a comment beside it, sits in the lines asked about.
   const isYours = (place: Place): boolean => {
@@ -344,8 +358,8 @@ function runLike(root: string, target: string): Report {
   const checkable = (scan: FileScan): boolean =>
     ours.has(scan.path) &&
     scan.windows.some((w) => {
-      const startLine = lineOf(scan, scan.tokens[w.tokenStart]?.start ?? 0);
-      const endLine = lineOf(scan, (scan.tokens[w.tokenEnd - 1]?.end ?? 1) - 1);
+      const startLine = lineOf(scan, scan.starts[w.tokenStart] ?? 0);
+      const endLine = lineOf(scan, (scan.ends[w.tokenEnd - 1] ?? 1) - 1);
       const q = query(scan.path);
       return endLine - startLine + 1 >= MIN_LINES && startLine >= q.startLine && endLine <= q.endLine;
     });
@@ -369,23 +383,24 @@ function runLike(root: string, target: string): Report {
   return { text: lines.join('\n'), json, found };
 }
 
-function runPage(dirs: string[], out: string | undefined): string {
-  const repos: RepoReport[] = dirs.map((dir) => {
-    const root = repoRoot(resolve(dir));
-    const branch = defaultBase(root);
-    const rev = revParse(root, branch);
-    const files = treeAt(root, rev);
-    const url = githubUrl(root);
-    return {
+async function runPage(dirs: string[], out: string | undefined): Promise<string> {
+  const repos: RepoReport[] = [];
+  for (const dir of dirs) {
+    const { root, gitDir } = await repoAt(resolve(dir));
+    const branch = await defaultBase(root);
+    const rev = await revParse(root, branch);
+    const files = (await readBlobs(root, await blobsAt(root, rev))).sort(byPath);
+    const url = await githubUrl(root);
+    repos.push({
       name: url ? (url.split('/').pop() ?? basename(root)) : basename(root),
       url,
       branch: branch.replace(/^origin\//, ''),
       rev,
       files: files.length,
       texts: new Map(files.map((f) => [f.path, f.text])),
-      clusters: findClusters(scanAll(files)),
-    };
-  });
+      clusters: await withScanner(gitDir, (scan) => findClusters(scan(files))),
+    });
+  }
   const path = resolve(out ?? join(tmpdir(), 'nicoslop', 'nicoslop-copies.html'));
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, renderPage(repos, new Date()));
@@ -397,7 +412,7 @@ function print(report: Report, json: boolean): void {
   if (report.found) process.exitCode = 1;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const args = Bun.argv.slice(2);
   if (args[0] === '-C') {
     const dir = args[1];
@@ -406,22 +421,31 @@ function main(): void {
     args.splice(0, 2);
   }
   const command = parseArgs(args);
+  const cwd = process.cwd();
   switch (command.kind) {
     case 'help':
       console.log(USAGE);
       return;
-    case 'repo':
-      print(runRepo(repoRoot(process.cwd()), command.limit), command.json);
+    case 'repo': {
+      const { root, gitDir } = await repoAt(cwd);
+      print(await withScanner(gitDir, (scan) => runRepo(scan, root, command.limit)), command.json);
       return;
-    case 'like':
-      print(runLike(repoRoot(process.cwd()), command.target), command.json);
+    }
+    case 'like': {
+      const { root, gitDir } = await repoAt(cwd);
+      print(await withScanner(gitDir, (scan) => runLike(scan, root, command.target)), command.json);
       return;
+    }
     case 'page':
-      console.log(runPage(command.repos, command.out));
+      console.log(await runPage(command.repos, command.out));
       return;
     case 'diff': {
-      const root = repoRoot(process.cwd());
-      print(runDiff(root, command.base ?? defaultBase(root)), command.json);
+      const chosen = Promise.resolve(command.base ?? defaultBase(cwd));
+      const lookups = Promise.all([repoAt(cwd), chosen, chosen.then((base) => mergeBase(cwd, base))]);
+      // Nearly every check follows an edit, so the parser loads while Git answers.
+      loadParser();
+      const [{ root, gitDir }, base, since] = await lookups;
+      print(await withScanner(gitDir, (scan) => runDiff(scan, root, base, since)), command.json);
       return;
     }
     default: {
@@ -432,7 +456,7 @@ function main(): void {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   console.error(`nicoslop: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(2);

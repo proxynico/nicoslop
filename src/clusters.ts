@@ -1,10 +1,11 @@
-import { exactText, type FileScan, lineOf, MIN_LINES, type Token } from './scan';
+import { type FileScan, lineOf, MIN_LINES, tokenText } from './saved';
 import { findSimilar, type Occ } from './similar';
 
 /** Lines a loosely similar group spans at least: shorter ones were mostly shared idioms, not copies. */
 export const MIN_LOOSE_LINES = 8;
 
-export type Place = { path: string; startLine: number; endLine: number; tokens: readonly Token[] };
+type Token = { start: number; end: number; exact: string };
+export type Place = { path: string; startLine: number; endLine: number; tokens: Token[] };
 export type Kind = 'identical' | 'nearly_identical' | 'loosely_similar';
 export type Cluster = { kind: Kind; tokens: number; lines: number; mass: number; places: Place[] };
 
@@ -34,7 +35,7 @@ function matchingWindows(scans: FileScan[]): Occ[][] {
     const kept: Occ[] = [];
     for (const occ of occs) {
       const prev = kept.at(-1);
-      if (prev && prev.list === occ.list && occ.first <= prev.last) continue;
+      if (prev && prev.file === occ.file && prev.list === occ.list && occ.first <= prev.last) continue;
       kept.push(occ);
     }
     if (kept.length >= 2) groups.push(kept);
@@ -46,12 +47,12 @@ function matchingWindows(scans: FileScan[]): Occ[][] {
 function mergeRuns(groups: Occ[][]): Occ[][] {
   const at = new Map<string, { group: Occ[]; occ: Occ }>();
   for (const group of groups) {
-    for (const occ of group) at.set(`${occ.list}:${occ.first}`, { group, occ });
+    for (const occ of group) at.set(`${occ.file}:${occ.list}:${occ.first}`, { group, occ });
   }
   const merged: Occ[][] = [];
   for (const group of groups) {
     // A group with the same predecessor is already part of a longer run.
-    const previous = group.map((occ) => at.get(`${occ.list}:${occ.first - 1}`)?.group);
+    const previous = group.map((occ) => at.get(`${occ.file}:${occ.list}:${occ.first - 1}`)?.group);
     if (previous[0] && previous.every((prev) => prev === previous[0])) continue;
     let runs = [group];
     for (let offset = 1; runs.length; offset++) {
@@ -59,7 +60,7 @@ function mergeRuns(groups: Occ[][]): Occ[][] {
       for (const run of runs) {
         const branches = new Map<Occ[], Occ[]>();
         for (const occ of run) {
-          const next = at.get(`${occ.list}:${occ.first + offset}`);
+          const next = at.get(`${occ.file}:${occ.list}:${occ.first + offset}`);
           if (!next) continue;
           const branch = branches.get(next.group) ?? [];
           branch.push({ ...occ, last: next.occ.last, tokenEnd: next.occ.tokenEnd });
@@ -111,8 +112,8 @@ function dropCovered(clusters: Occ[][], exact?: Occ[][]): Occ[][] {
  * Loosely similar groups outside the `exact` ones. A copy joins a group only when it spans MIN_LOOSE_LINES itself and
  * matches every copy already in it, because a chain of matches doesn't make its two ends alike.
  */
-function looseGroups(scans: FileScan[], exact: Occ[][]): Occ[][] {
-  const { pairs, isSimilar } = findSimilar(scans);
+function looseGroups(scans: FileScan[], exact: Occ[][], touching: (path: string) => boolean): Occ[][] {
+  const { pairs, isSimilar } = findSimilar(scans, touching);
   const inExact = (a: Occ, b: Occ): boolean => exact.some((group) => group.some((o) => covers(o, a)) && group.some((o) => covers(o, b)));
   const nodes: Occ[] = [];
   const nodeOf = (occ: Occ): Occ => {
@@ -135,44 +136,45 @@ function looseGroups(scans: FileScan[], exact: Occ[][]): Occ[][] {
   return groups;
 }
 
+function linesOf(scan: FileScan, occ: Occ): { startLine: number; endLine: number } {
+  return { startLine: lineOf(scan, scan.starts[occ.tokenStart] ?? 0), endLine: lineOf(scan, (scan.ends[occ.tokenEnd - 1] ?? 1) - 1) };
+}
+
 function longEnough(scans: FileScan[], occ: Occ, minimum: number): boolean {
   const scan = scans[occ.file];
   if (!scan) return false;
-  const { startLine, endLine } = lineRange(scan, occ);
+  const { startLine, endLine } = linesOf(scan, occ);
   return endLine - startLine + 1 >= minimum;
 }
 
-function lineRange(scan: FileScan, occ: Occ) {
-  const first = scan.tokens[occ.tokenStart];
-  const last = scan.tokens[occ.tokenEnd - 1];
-  return {
-    startLine: lineOf(scan, first?.start ?? 0),
-    endLine: lineOf(scan, (last?.end ?? 1) - 1),
-  };
+function place(scan: FileScan, occ: Occ): Place {
+  const tokens: Token[] = [];
+  for (let i = occ.tokenStart; i < occ.tokenEnd; i++) tokens.push({ start: scan.starts[i] ?? 0, end: scan.ends[i] ?? 0, exact: tokenText(scan, i) });
+  return { path: scan.path, ...linesOf(scan, occ), tokens };
 }
 
 /**
  * Copy groups: identical and nearly identical ones biggest first, then loosely similar ones biggest first.
  * `keepCovered` keeps a group even when a bigger one already covers each of its copies by half, for a caller that
  * looks at only some lines and would otherwise lose the group that holds them. `loose: false` skips loosely similar
- * groups.
+ * groups. `looseTouching` picks the files a loosely similar group must reach; groups that reach none may be missing.
  */
-export function findClusters(scans: FileScan[], { keepCovered = false, loose = true } = {}): Cluster[] {
+export function findClusters(
+  scans: FileScan[],
+  { keepCovered = false, loose = true, looseTouching = () => true }: { keepCovered?: boolean; loose?: boolean; looseTouching?: (path: string) => boolean } = {},
+): Cluster[] {
   // A short match shared by more files must not hide a reportable one.
   const runs = mergeRuns(matchingWindows(scans)).filter((group) => group.some((occ) => longEnough(scans, occ, MIN_LINES)));
   const exact = keepCovered ? byMass(runs) : dropCovered(runs);
-  const similar = loose ? looseGroups(scans, exact) : [];
+  const similar = loose ? looseGroups(scans, exact, looseTouching) : [];
   const groups = [...exact.map((occs) => ({ occs, loose: false })), ...(keepCovered ? byMass(similar) : dropCovered(similar, exact)).map((occs) => ({ occs, loose: true }))];
   return groups.map(({ occs, loose }): Cluster => {
-    const located = occs.flatMap((occ) => {
+    const places = occs.flatMap((occ) => {
       const scan = scans[occ.file];
-      return scan ? [{ scan, occ }] : [];
+      return scan ? [place(scan, occ)] : [];
     });
-    const places = located.map(({ scan, occ }) => ({
-      path: scan.path, ...lineRange(scan, occ), tokens: scan.tokens.slice(occ.tokenStart, occ.tokenEnd),
-    }));
     const lines = Math.max(...places.map((p) => p.endLine - p.startLine + 1));
-    const texts = new Set(located.map(({ scan, occ }) => exactText(scan.tokens, occ.tokenStart, occ.tokenEnd)));
+    const texts = new Set(places.map((p) => p.tokens.map((token) => token.exact).join('\u0001')));
     const kind: Kind = loose ? 'loosely_similar' : texts.size === 1 ? 'identical' : 'nearly_identical';
     return { kind, tokens: Math.max(...occs.map(size)), lines, mass: mass(occs), places };
   });

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 test('the change check follows renamed copies to their current source lines', () => {
   const root = mkdtempSync(join(tmpdir(), 'nicoslop-change-'));
   const cli = join(import.meta.dir, '../src/cli.ts');
-  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1' };
+  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', TMPDIR: join(root, '.git') };
   const source = [
     'export function total(rows: number[]) {',
     '  const positive = rows.filter(value => value > 0);',

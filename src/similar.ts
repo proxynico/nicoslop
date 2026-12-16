@@ -1,4 +1,4 @@
-import type { FileScan, Window } from './scan';
+import { type FileScan, LOCAL, SYNTAX, tokenText, type Window } from './saved';
 
 /** A stretch of one list in one file, from the window starting at item `first` to the one ending at item `last`. */
 export type Occ = Omit<Window, 'norm'> & { file: number };
@@ -35,23 +35,24 @@ function contentOf(scans: FileScan[]): Content[] {
   return scans.map((scan) => {
     const codes: number[] = [];
     const tokens: number[] = [];
-    const at = new Int32Array(scan.tokens.length + 1);
-    scan.tokens.forEach((token, i) => {
+    const at = new Int32Array(scan.kinds.length + 1);
+    scan.kinds.forEach((kind, i) => {
       at[i] = codes.length;
-      if (!token.isContent) return;
+      if (kind === SYNTAX) return;
       tokens.push(i);
-      if (token.norm.kind === 'local') {
+      if (kind === LOCAL) {
         codes.push(0);
         return;
       }
-      let id = ids.get(token.exact);
+      const name = tokenText(scan, i);
+      let id = ids.get(name);
       if (id === undefined) {
         id = ids.size + 1;
-        ids.set(token.exact, id);
+        ids.set(name, id);
       }
       codes.push(id);
     });
-    at[scan.tokens.length] = codes.length;
+    at[scan.kinds.length] = codes.length;
     return { codes: Int32Array.from(codes), tokens: Int32Array.from(tokens), at };
   });
 }
@@ -59,7 +60,7 @@ function contentOf(scans: FileScan[]): Content[] {
 function mix(h: number): number {
   h = Math.imul(h ^ (h >>> 16), 0x7feb352d);
   h = Math.imul(h ^ (h >>> 15), 0x846ca68b);
-  return (h ^ (h >>> 16)) >>> 0;
+  return h ^ (h >>> 16);
 }
 
 function bounds(content: Content[], occ: Occ): { from: number; to: number } {
@@ -73,33 +74,48 @@ function contentSize(content: Content[], occ: Occ): number {
 }
 
 /** Each unit's MinHash signature, BANDS × ROWS minimums over its shingles. */
-function signatures(content: Content[], units: Occ[]): Uint32Array {
+function signatures(content: Content[], units: Occ[]): Int32Array {
   const hashes = BANDS * ROWS;
-  const seeds = Uint32Array.from({ length: hashes }, (_, j) => mix(j + 1));
+  const seeds = Int32Array.from({ length: hashes }, (_, j) => mix(j + 1));
   const shingles = content.map(({ codes }) =>
-    Uint32Array.from({ length: Math.max(0, codes.length - SHINGLE + 1) }, (_, i) => {
+    Int32Array.from({ length: Math.max(0, codes.length - SHINGLE + 1) }, (_, i) => {
       let h = 0;
       for (let k = 0; k < SHINGLE; k++) h = mix(h ^ (codes[i + k] ?? 0));
       return h;
     }),
   );
-  const sig = new Uint32Array(units.length * hashes).fill(0xffffffff);
+  const sig = new Int32Array(units.length * hashes);
+  const leastAt = new Int32Array(hashes);
+  let previous = { file: -1, from: 0, end: 0 };
   units.forEach((unit, n) => {
-    const own = shingles[unit.file] ?? new Uint32Array();
+    const own = shingles[unit.file] ?? new Int32Array();
     const { from, to } = bounds(content, unit);
-    for (let i = from; i <= to - SHINGLE; i++) {
-      const shingle = own[i] ?? 0;
-      for (let j = 0; j < hashes; j++) {
-        const value = mix(shingle ^ (seeds[j] ?? 0));
-        if (value < (sig[n * hashes + j] ?? 0)) sig[n * hashes + j] = value;
+    const end = to - SHINGLE + 1;
+    // Neighbouring windows overlap, so a minimum still inside this one only needs comparing with the shingles after it.
+    const overlaps = previous.file === unit.file && previous.from <= from && from <= previous.end && previous.end <= end;
+    // Whole 32-bit numbers with the top bit flipped compare in the same order as unsigned ones, and far faster.
+    for (let j = 0; j < hashes; j++) {
+      const seed = seeds[j] ?? 0;
+      const holds = overlaps && (leastAt[j] ?? 0) >= from;
+      let least = holds ? (sig[(n - 1) * hashes + j] ?? 0) ^ 0x80000000 : 0x7fffffff;
+      let at = holds ? (leastAt[j] ?? 0) : from;
+      for (let i = holds ? previous.end : from; i < end; i++) {
+        const value = mix((own[i] ?? 0) ^ seed) ^ 0x80000000;
+        if (value < least) {
+          least = value;
+          at = i;
+        }
       }
+      sig[n * hashes + j] = least ^ 0x80000000;
+      leastAt[j] = at;
     }
+    previous = { file: unit.file, from, end };
   });
   return sig;
 }
 
 /** Unit pairs that share a band. */
-function candidates(units: Occ[], sig: Uint32Array): [Occ, Occ][] {
+function candidates(units: Occ[], sig: Int32Array): [Occ, Occ][] {
   const seen = new Set<number>();
   const pairs: [Occ, Occ][] = [];
   for (let band = 0; band < BANDS; band++) {
@@ -240,17 +256,18 @@ function align(scans: FileScan[], content: Content[], a: Occ, b: Occ): Match {
   if (Math.min(n, m) < MIN_SUPPORT * longer || longer > MAX_CONTENT || longer === 0) return none;
   const aCodes = A.codes.subarray(aFrom, aTo);
   const bCodes = B.codes.subarray(bFrom, bTo);
-  const localNames = (scan: FileScan | undefined, c: Content, from: number, length: number): (string | undefined)[] =>
-    Array.from({ length }, (_, k) => {
-      const norm = scan?.tokens[c.tokens[from + k] ?? 0]?.norm;
-      return norm?.kind === 'local' ? norm.name : undefined;
-    });
-  const aNames = localNames(scans[a.file], A, aFrom, n);
-  const bNames = localNames(scans[b.file], B, bFrom, m);
   // A first alignment lets any local name match any other, and counts how often each pair of names lines up. The
   // second can only match fewer, so a pair this one already rules out stops here.
   const loose = lcs(n, m, (i, j) => aCodes[i] === bCodes[j]);
   if (loose.length < MIN_SUPPORT * longer) return none;
+  const localNames = (scan: FileScan | undefined, c: Content, from: number, length: number): (string | undefined)[] =>
+    Array.from({ length }, (_, k) => {
+      const token = c.tokens[from + k] ?? 0;
+      // A name spelled with escapes, such as \u0069tem, is the name it stands for.
+      return scan?.kinds[token] === LOCAL ? tokenText(scan, token).replace(/\\u(?:\{([\da-f]+)\}|([\da-f]{4}))/gi, (_, long?: string, short?: string) => String.fromCodePoint(parseInt(long ?? short ?? '', 16))) : undefined;
+    });
+  const aNames = localNames(scans[a.file], A, aFrom, n);
+  const bNames = localNames(scans[b.file], B, bFrom, m);
   const counts = new Map<string, Map<string, number>>();
   for (const { i, j } of loose) {
     const from = aNames[i];
@@ -312,14 +329,20 @@ function join(content: Content[], pairs: [Occ, Occ][]): [Occ, Occ][] {
   return joined;
 }
 
+/** One number per list of one file; no file has anywhere near 2^20 lists. */
+function listKey({ file, list }: Pick<Occ, 'file' | 'list'>): number {
+  return file * 2 ** 20 + list;
+}
+
 type Similar = { pairs: [Occ, Occ][]; isSimilar: (a: Occ, b: Occ) => boolean };
 
 /**
  * Stretches that share at least MIN_SUPPORT of their content in order, found the way Deslop finds them: MinHash and
  * LSH over every window pick candidate pairs, an alignment checks each one, and checked pairs that overlap join.
- * `isSimilar` runs the same check on any two stretches.
+ * `isSimilar` runs the same check on any two stretches. Pairs that no chain of similar pairs links to a file `touching`
+ * accepts are left out, since they can't join a group that reaches one.
  */
-export function findSimilar(scans: FileScan[]): Similar {
+export function findSimilar(scans: FileScan[], touching: (path: string) => boolean): Similar {
   const content = contentOf(scans);
   const units = scans.flatMap((scan, file) =>
     scan.windows.flatMap(({ norm: _norm, ...window }) => {
@@ -342,6 +365,21 @@ export function findSimilar(scans: FileScan[]): Similar {
     const { share, core } = match(a, b);
     return share >= MIN_SUPPORT && core >= MIN_CORE;
   };
-  const pairs = candidates(units, signatures(content, units)).filter(([a, b]) => match(a, b).share >= MIN_SUPPORT);
+  const reached = new Set(scans.flatMap((scan, file) => (touching(scan.path) ? scan.windows.map(({ list }) => listKey({ file, list })) : [])));
+  const found = candidates(units, signatures(content, units));
+  const aligned = new Set<[Occ, Occ]>();
+  for (let left = found, before = -1; before !== reached.size; ) {
+    before = reached.size;
+    left = left.filter((pair) => {
+      const [a, b] = pair;
+      if (!reached.has(listKey(a)) && !reached.has(listKey(b))) return true;
+      if (match(a, b).share >= MIN_SUPPORT) {
+        aligned.add(pair);
+        reached.add(listKey(a)).add(listKey(b));
+      }
+      return false;
+    });
+  }
+  const pairs = found.filter((pair) => aligned.has(pair));
   return { pairs: join(content, pairs).filter(([a, b]) => isSimilar(a, b)), isSimilar };
 }

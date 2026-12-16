@@ -6,6 +6,7 @@
     "nicoslop": "src/cli.ts"
   },
   "scripts": {
+    "postinstall": "bun build node_modules/typescript/lib/typescript.js --target=bun --format=cjs --bytecode --outdir=node_modules/.cache/nicoslop",
     "typecheck": "tsc --noEmit",
     "check": "bun run typecheck && bun test"
   },
