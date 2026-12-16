@@ -1,0 +1,144 @@
+import { deserialize, serialize } from 'bun:jsc';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { version as parserVersion } from 'typescript/package.json';
+import type { SourceText } from './git';
+import type { scanFile } from './scan';
+
+export const SYNTAX = 0;
+export const CONTENT = 1;
+export const LOCAL = 2;
+
+/** A stretch of whole items in one list, long enough to compare. `norm` hashes its code with local names and values replaced. */
+export type Window = {
+  list: number;
+  first: number;
+  last: number;
+  tokenStart: number;
+  tokenEnd: number;
+  norm: bigint | number;
+};
+
+/** What one text holds. Positions count from its start and lists from its first, so every file with that text can use it. */
+export type Scan = {
+  /** Names declared inside functions and blocks, which a nearly identical copy may rename. */
+  locals: ReadonlySet<string>;
+  /** Names the file imports or declares at its top level. */
+  topLevel: ReadonlySet<string>;
+  starts: Uint32Array;
+  ends: Uint32Array;
+  /** Per token: LOCAL for a local name, CONTENT for other names, values and on-screen text, SYNTAX for keywords and punctuation. */
+  kinds: Uint8Array;
+  lineStarts: Uint32Array;
+  windows: Window[];
+};
+
+export type FileScan = SourceText & Scan;
+
+/** One token as written. */
+export function tokenText({ text, starts, ends }: FileScan, token: number): string {
+  return text.slice(starts[token], ends[token]);
+}
+
+export function lineOf({ lineStarts }: FileScan, pos: number): number {
+  let low = 0;
+  let high = lineStarts.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if ((lineStarts[mid] ?? Infinity) <= pos) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** Scans `files`, each a pure function of its text, file type and `assumed` names. */
+export type Scanner = (files: readonly SourceText[], assumed?: ReadonlySet<string>) => FileScan[];
+
+// A saved scan is good only for the code, parser and Bun that made it.
+const SEED = Bun.hash(['scan.ts', 'saved.ts'].map((file) => readFileSync(join(import.meta.dir, file), 'utf8')).join('') + parserVersion + Bun.version);
+const SEAL = 8;
+
+function load(path: string): Map<string, Scan> {
+  try {
+    if (statSync(path).uid !== process.getuid?.()) return new Map();
+    const file = readFileSync(path);
+    const body = file.subarray(SEAL);
+    return file.readBigUInt64LE() === Bun.hash(body, SEED) ? deserialize(body) : new Map();
+  } catch {
+    return new Map();
+  }
+}
+
+function save(path: string, scans: Map<string, Scan>): void {
+  const body = serialize(scans, { binaryType: 'nodebuffer' });
+  const seal = Buffer.alloc(SEAL);
+  seal.writeBigUInt64LE(BigInt(Bun.hash(body, SEED)));
+  const draft = `${path}.${process.pid}`;
+  try {
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(draft, Buffer.concat([seal, body]), { mode: 0o600 });
+    renameSync(draft, path);
+  } catch {
+    // Saving only speeds up the next run; this one already has its scans.
+  }
+}
+
+/**
+ * Runs `work` with a scanner that reuses the scans the last run in this repository or one of its worktrees saved, then
+ * saves the ones this run used. The TypeScript parser loads only when a text has no saved scan.
+ */
+export function withScanner<T>(gitDir: string, work: (scan: Scanner) => T): T {
+  const path = join(tmpdir(), 'nicoslop', `${Bun.hash(gitDir).toString(36)}.scans`);
+  const saved = load(path);
+  const used = new Map<string, Scan>();
+  let grew = false;
+  const parse = (file: SourceText, assumed: ReadonlySet<string>): Scan => {
+    const parser: { scanFile: typeof scanFile } = require('./scan');
+    return parser.scanFile(file, assumed);
+  };
+  const result = work((files, assumed) =>
+    files.map((file) => {
+      if (assumed) return { ...file, ...parse(file, assumed) };
+      const key = `${file.path.slice(file.path.lastIndexOf('.'))}:${Bun.hash(file.text)}`;
+      let scan = used.get(key) ?? saved.get(key);
+      if (!scan) {
+        scan = parse(file, new Set());
+        grew = true;
+      }
+      used.set(key, scan);
+      return { ...file, ...scan };
+    }),
+  );
+  if (grew) save(path, used);
+  return result;
+}
+
+/**
+ * Which names a draft uses without declaring count as local: `none`; `likely`, those more of the repo's files
+ * declare as a local than import or declare at their top level; or `all`, every name any file declares as a local.
+ */
+export type Assume = 'none' | 'likely' | 'all';
+
+/**
+ * Scans the repo's files, then drafts of code that may not run on their own. A fragment cut from a function uses
+ * names it doesn't declare, and each draft says which of them count as local, so the caller can scan one draft
+ * under each choice and keep every match.
+ */
+export function scanWithDrafts(scan: Scanner, files: readonly SourceText[], drafts: readonly (SourceText & { assume: Assume })[]): FileScan[] {
+  const scans = scan(files);
+  if (drafts.length === 0) return scans;
+  const count = (names: (scan: FileScan) => ReadonlySet<string>): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const scan of scans) for (const name of names(scan)) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return counts;
+  };
+  const top = count((scan) => scan.topLevel);
+  const locals = count((scan) => scan.locals);
+  const assumed: Record<Assume, ReadonlySet<string>> = {
+    none: new Set(),
+    likely: new Set([...locals].filter(([name, n]) => n > (top.get(name) ?? 0)).map(([name]) => name)),
+    all: new Set(locals.keys()),
+  };
+  return [...scans, ...drafts.flatMap(({ path, text, assume }) => scan([{ path, text }], assumed[assume]))];
+}

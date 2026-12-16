@@ -32,8 +32,10 @@ function gitText(root: string, args: string[]): string {
   return git(root, args).toString();
 }
 
-export function repoRoot(dir: string): string {
-  return gitText(dir, ['rev-parse', '--show-toplevel']).trim();
+/** The checkout holding `dir`, and the Git folder it shares with its worktrees. */
+export function repoAt(dir: string): { root: string; gitDir: string } {
+  const [root = '', gitDir = ''] = gitText(dir, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']).trim().split('\n');
+  return { root, gitDir };
 }
 
 export function isSource(path: string): boolean {

@@ -1,31 +1,12 @@
 import ts from 'typescript';
+import type { SourceText } from './git';
+import { CONTENT, LOCAL, type Scan, SYNTAX, type Window } from './saved';
 
-export const MIN_TOKENS = 60;
+const MIN_TOKENS = 60;
 
 /** `isContent` marks names, values and on-screen text, as against keywords and punctuation. */
-export type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean };
+type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean };
 type Norm = { kind: 'fixed'; text: string } | { kind: 'local'; name: string };
-
-export type Window = {
-  list: number;
-  first: number;
-  last: number;
-  tokenStart: number;
-  tokenEnd: number;
-  norm: bigint | number;
-};
-
-export type FileScan = {
-  path: string;
-  text: string;
-  /** Names declared inside functions and blocks, which a nearly identical copy may rename. */
-  locals: ReadonlySet<string>;
-  /** Names the file imports or declares at its top level. */
-  topLevel: ReadonlySet<string>;
-  tokens: Token[];
-  lineStarts: readonly number[];
-  windows: Window[];
-};
 
 const LITERALS = new Map<ts.SyntaxKind, string>([
   [ts.SyntaxKind.StringLiteral, '$str'],
@@ -197,7 +178,7 @@ function firstTokenAtOrAfter(tokens: Token[], pos: number): number {
   return low;
 }
 
-export function normText(tokens: Token[], start: number, end: number): string {
+function normText(tokens: Token[], start: number, end: number): string {
   const renames = new Map<string, number>();
   const parts: string[] = [];
   for (let i = start; i < end; i++) {
@@ -217,24 +198,13 @@ export function normText(tokens: Token[], start: number, end: number): string {
   return parts.join('\u0001');
 }
 
-export function exactText(tokens: Token[], start: number, end: number): string {
-  return tokens
-    .slice(start, end)
-    .map((token) => token.exact)
-    .join('\u0001');
-}
-
-// Lists are numbered across every scan, so windows from different files never share a list, even when one
-// file's scan is reused next to fresh ones.
-let lists = 0;
-
-type ScanInput = { path: string; text: string; assumed: ReadonlySet<string> };
-
-function scanFile({ path, text, assumed }: ScanInput): FileScan {
+/** `assumed` names count as local when the text uses them without declaring them at its top level. */
+export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string>): Scan {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
   const { locals, topLevel } = declaredNames(sf, assumed);
   const tokens = collectTokens(sf, locals);
   const windows: Window[] = [];
+  let lists = 0;
   const codeBefore = [0];
   for (const token of tokens) codeBefore.push((codeBefore.at(-1) ?? 0) + (token.isCode ? 1 : 0));
 
@@ -271,56 +241,13 @@ function scanFile({ path, text, assumed }: ScanInput): FileScan {
   };
   visit(sf);
 
-  return { path, text, locals, topLevel, tokens, lineStarts: sf.getLineStarts(), windows };
-}
-
-export function lineOf(scan: FileScan, pos: number): number {
-  let low = 0;
-  let high = scan.lineStarts.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if ((scan.lineStarts[mid] ?? Infinity) <= pos) low = mid + 1;
-    else high = mid;
-  }
-  return low;
-}
-
-type Source = { path: string; text: string };
-
-/** Scans every file, reusing a scan from `reuse` when its path and text are the same. */
-export function scanAll(files: readonly Source[], reuse: readonly FileScan[] = []): FileScan[] {
-  const known = new Map(reuse.map((scan) => [scan.path, scan]));
-  return files.map(({ path, text }) => {
-    const scan = known.get(path);
-    return scan?.text === text ? scan : scanFile({ path, text, assumed: new Set() });
-  });
-}
-
-/**
- * Which names a draft uses without declaring count as local: `none`; `likely`, those more of the repo's files
- * declare as a local than import or declare at their top level; or `all`, every name any file declares as a local.
- */
-export type Assume = 'none' | 'likely' | 'all';
-
-/**
- * Scans the repo's files, then drafts of code that may not run on their own. A fragment cut from a function uses
- * names it doesn't declare, and each draft says which of them count as local, so the caller can scan one draft
- * under each choice and keep every match.
- */
-export function scanWithDrafts(files: readonly Source[], drafts: readonly (Source & { assume: Assume })[]): FileScan[] {
-  const scans = scanAll(files);
-  if (drafts.length === 0) return scans;
-  const count = (names: (scan: FileScan) => ReadonlySet<string>): Map<string, number> => {
-    const counts = new Map<string, number>();
-    for (const scan of scans) for (const name of names(scan)) counts.set(name, (counts.get(name) ?? 0) + 1);
-    return counts;
+  return {
+    locals,
+    topLevel,
+    starts: Uint32Array.from(tokens, (token) => token.start),
+    ends: Uint32Array.from(tokens, (token) => token.end),
+    kinds: Uint8Array.from(tokens, (token) => (token.norm.kind === 'local' ? LOCAL : token.isContent ? CONTENT : SYNTAX)),
+    lineStarts: Uint32Array.from(sf.getLineStarts()),
+    windows,
   };
-  const top = count((scan) => scan.topLevel);
-  const locals = count((scan) => scan.locals);
-  const assumed: Record<Assume, ReadonlySet<string>> = {
-    none: new Set(),
-    likely: new Set([...locals].filter(([name, n]) => n > (top.get(name) ?? 0)).map(([name]) => name)),
-    all: new Set(locals.keys()),
-  };
-  return [...scans, ...drafts.map(({ path, text, assume }) => scanFile({ path, text, assumed: assumed[assume] }))];
 }

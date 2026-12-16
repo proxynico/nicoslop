@@ -1,11 +1,12 @@
-import { exactText, type FileScan, lineOf, type Token } from './scan';
+import { type FileScan, lineOf, tokenText } from './saved';
 import { findSimilar, type Occ } from './similar';
 
 export const MIN_LINES = 5;
 /** Lines a loosely similar group spans at least: shorter ones were mostly shared idioms, not copies. */
 export const MIN_LOOSE_LINES = 8;
 
-export type Place = { path: string; startLine: number; endLine: number; tokens: readonly Token[] };
+type Token = { start: number; end: number; exact: string };
+export type Place = { path: string; startLine: number; endLine: number; tokens: Token[] };
 export type Kind = 'identical' | 'nearly_identical' | 'loosely_similar';
 export type Cluster = { kind: Kind; tokens: number; lines: number; mass: number; places: Place[] };
 
@@ -35,7 +36,7 @@ function matchingWindows(scans: FileScan[]): Occ[][] {
     const kept: Occ[] = [];
     for (const occ of occs) {
       const prev = kept.at(-1);
-      if (prev && prev.list === occ.list && occ.first <= prev.last) continue;
+      if (prev && prev.file === occ.file && prev.list === occ.list && occ.first <= prev.last) continue;
       kept.push(occ);
     }
     if (kept.length >= 2) groups.push(kept);
@@ -48,7 +49,7 @@ function mergeRuns(groups: Occ[][]): Occ[][] {
   const runs = new Map<string, Occ[][]>();
   for (const group of groups) {
     const base = group[0]?.first ?? 0;
-    const key = group.map((occ) => `${occ.list}:${occ.first - base}`).join(',');
+    const key = group.map((occ) => `${occ.file}:${occ.list}:${occ.first - base}`).join(',');
     const bucket = runs.get(key);
     if (bucket) bucket.push(group);
     else runs.set(key, [group]);
@@ -121,7 +122,7 @@ function looseGroups(scans: FileScan[], exact: Occ[][], touching: (path: string)
   const longEnough = (occ: Occ): boolean => {
     const scan = scans[occ.file];
     if (!scan) return false;
-    const { startLine, endLine } = place(scan, occ);
+    const { startLine, endLine } = linesOf(scan, occ);
     return endLine - startLine + 1 >= MIN_LOOSE_LINES;
   };
   const fits = (occ: Occ, group: Occ[]): boolean =>
@@ -138,15 +139,14 @@ function looseGroups(scans: FileScan[], exact: Occ[][], touching: (path: string)
   return groups;
 }
 
+function linesOf(scan: FileScan, occ: Occ): { startLine: number; endLine: number } {
+  return { startLine: lineOf(scan, scan.starts[occ.tokenStart] ?? 0), endLine: lineOf(scan, (scan.ends[occ.tokenEnd - 1] ?? 1) - 1) };
+}
+
 function place(scan: FileScan, occ: Occ): Place {
-  const first = scan.tokens[occ.tokenStart];
-  const last = scan.tokens[occ.tokenEnd - 1];
-  return {
-    path: scan.path,
-    startLine: lineOf(scan, first?.start ?? 0),
-    endLine: lineOf(scan, (last?.end ?? 1) - 1),
-    tokens: scan.tokens.slice(occ.tokenStart, occ.tokenEnd),
-  };
+  const tokens: Token[] = [];
+  for (let i = occ.tokenStart; i < occ.tokenEnd; i++) tokens.push({ start: scan.starts[i] ?? 0, end: scan.ends[i] ?? 0, exact: tokenText(scan, i) });
+  return { path: scan.path, ...linesOf(scan, occ), tokens };
 }
 
 /**
@@ -164,14 +164,13 @@ export function findClusters(
   const similar = loose ? looseGroups(scans, exact, looseTouching) : [];
   const groups = [...exact.map((occs) => ({ occs, loose: false })), ...(keepCovered ? byMass(similar) : dropCovered(similar, exact)).map((occs) => ({ occs, loose: true }))];
   return groups.flatMap(({ occs, loose }): Cluster[] => {
-    const located = occs.flatMap((occ) => {
+    const places = occs.flatMap((occ) => {
       const scan = scans[occ.file];
-      return scan ? [{ scan, occ }] : [];
+      return scan ? [place(scan, occ)] : [];
     });
-    const places = located.map(({ scan, occ }) => place(scan, occ));
     const lines = Math.max(...places.map((p) => p.endLine - p.startLine + 1));
     if (lines < MIN_LINES) return [];
-    const texts = new Set(located.map(({ scan, occ }) => exactText(scan.tokens, occ.tokenStart, occ.tokenEnd)));
+    const texts = new Set(places.map((p) => p.tokens.map((token) => token.exact).join('\u0001')));
     const kind: Kind = loose ? 'loosely_similar' : texts.size === 1 ? 'identical' : 'nearly_identical';
     return [{ kind, tokens: Math.max(...occs.map(size)), lines, mass: mass(occs), places }];
   });

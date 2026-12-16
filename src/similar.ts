@@ -1,4 +1,4 @@
-import type { FileScan, Window } from './scan';
+import { type FileScan, LOCAL, SYNTAX, tokenText, type Window } from './saved';
 
 /** A stretch of one list in one file, from the window starting at item `first` to the one ending at item `last`. */
 export type Occ = Omit<Window, 'norm'> & { file: number };
@@ -35,23 +35,24 @@ function contentOf(scans: FileScan[]): Content[] {
   return scans.map((scan) => {
     const codes: number[] = [];
     const tokens: number[] = [];
-    const at = new Int32Array(scan.tokens.length + 1);
-    scan.tokens.forEach((token, i) => {
+    const at = new Int32Array(scan.kinds.length + 1);
+    scan.kinds.forEach((kind, i) => {
       at[i] = codes.length;
-      if (!token.isContent) return;
+      if (kind === SYNTAX) return;
       tokens.push(i);
-      if (token.norm.kind === 'local') {
+      if (kind === LOCAL) {
         codes.push(0);
         return;
       }
-      let id = ids.get(token.exact);
+      const name = tokenText(scan, i);
+      let id = ids.get(name);
       if (id === undefined) {
         id = ids.size + 1;
-        ids.set(token.exact, id);
+        ids.set(name, id);
       }
       codes.push(id);
     });
-    at[scan.tokens.length] = codes.length;
+    at[scan.kinds.length] = codes.length;
     return { codes: Int32Array.from(codes), tokens: Int32Array.from(tokens), at };
   });
 }
@@ -242,8 +243,8 @@ function align(scans: FileScan[], content: Content[], a: Occ, b: Occ): Match {
   const bCodes = B.codes.subarray(bFrom, bTo);
   const localNames = (scan: FileScan | undefined, c: Content, from: number, length: number): (string | undefined)[] =>
     Array.from({ length }, (_, k) => {
-      const norm = scan?.tokens[c.tokens[from + k] ?? 0]?.norm;
-      return norm?.kind === 'local' ? norm.name : undefined;
+      const token = c.tokens[from + k] ?? 0;
+      return scan?.kinds[token] === LOCAL ? tokenText(scan, token) : undefined;
     });
   const aNames = localNames(scans[a.file], A, aFrom, n);
   const bNames = localNames(scans[b.file], B, bFrom, m);
@@ -312,6 +313,11 @@ function join(content: Content[], pairs: [Occ, Occ][]): [Occ, Occ][] {
   return joined;
 }
 
+/** One number per list of one file; no file has anywhere near 2^20 lists. */
+function listKey({ file, list }: Pick<Occ, 'file' | 'list'>): number {
+  return file * 2 ** 20 + list;
+}
+
 type Similar = { pairs: [Occ, Occ][]; isSimilar: (a: Occ, b: Occ) => boolean };
 
 /**
@@ -343,17 +349,17 @@ export function findSimilar(scans: FileScan[], touching: (path: string) => boole
     const { share, core } = match(a, b);
     return share >= MIN_SUPPORT && core >= MIN_CORE;
   };
-  const reached = new Set(scans.flatMap((scan) => (touching(scan.path) ? scan.windows.map((window) => window.list) : [])));
+  const reached = new Set(scans.flatMap((scan, file) => (touching(scan.path) ? scan.windows.map(({ list }) => listKey({ file, list })) : [])));
   const found = candidates(units, signatures(content, units));
   const aligned = new Set<[Occ, Occ]>();
   for (let left = found, before = -1; before !== reached.size; ) {
     before = reached.size;
     left = left.filter((pair) => {
       const [a, b] = pair;
-      if (!reached.has(a.list) && !reached.has(b.list)) return true;
+      if (!reached.has(listKey(a)) && !reached.has(listKey(b))) return true;
       if (match(a, b).share >= MIN_SUPPORT) {
         aligned.add(pair);
-        reached.add(a.list).add(b.list);
+        reached.add(listKey(a)).add(listKey(b));
       }
       return false;
     });
