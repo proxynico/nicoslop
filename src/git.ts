@@ -17,24 +17,25 @@ export type Hunk = { oldStart: number; oldCount: number; newStart: number; newCo
 export type ChangedPath = { oldPath: string | null; newPath: string };
 export type FileChange = ChangedPath & { hunks: Hunk[] };
 
-export function git(root: string, args: string[], stdin?: string): Buffer {
-  const result = Bun.spawnSync(['git', '-c', 'core.quotePath=false', ...args], {
+async function git(root: string, args: string[], stdin?: string): Promise<Buffer> {
+  const child = Bun.spawn(['git', '-c', 'core.quotePath=false', ...args], {
     cwd: root,
     stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin),
     stdout: 'pipe',
     stderr: 'pipe',
   });
-  if (result.exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr.toString().trim()}`);
-  return result.stdout;
+  const [out, errors, exitCode] = await Promise.all([new Response(child.stdout).arrayBuffer(), new Response(child.stderr).text(), child.exited]);
+  if (exitCode !== 0) throw new Error(`git ${args.join(' ')} failed: ${errors.trim()}`);
+  return Buffer.from(out);
 }
 
-function gitText(root: string, args: string[]): string {
-  return git(root, args).toString();
+async function gitText(root: string, args: string[]): Promise<string> {
+  return (await git(root, args)).toString();
 }
 
 /** The checkout holding `dir`, and the Git folder it shares with its worktrees. */
-export function repoAt(dir: string): { root: string; gitDir: string } {
-  const [root = '', gitDir = ''] = gitText(dir, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']).trim().split('\n');
+export async function repoAt(dir: string): Promise<{ root: string; gitDir: string }> {
+  const [root = '', gitDir = ''] = (await gitText(dir, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'])).trim().split('\n');
   return { root, gitDir };
 }
 
@@ -46,11 +47,16 @@ function isScannable(text: string): boolean {
   return text.length <= MAX_BYTES && !GENERATED.test((LEADING_COMMENTS.exec(text)?.[0] ?? '').slice(0, 1000));
 }
 
-/** Source files in the working tree, tracked or untracked but not ignored. */
-export function workingTree(root: string): SourceText[] {
-  const listed = gitText(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']).split('\0');
+/** Every path in the working tree that isn't ignored, and which of them Git doesn't track. */
+export async function listFiles(root: string): Promise<{ paths: string[]; untracked: string[] }> {
+  const entries = (await gitText(root, ['ls-files', '-z', '-t', '--cached', '--others', '--exclude-standard'])).split('\0').filter((entry) => entry !== '');
+  return { paths: entries.map((entry) => entry.slice(2)), untracked: entries.flatMap((entry) => (entry.startsWith('?') ? [entry.slice(2)] : [])) };
+}
+
+/** The source files among `paths`, as they are on disk. */
+export function readSources(root: string, paths: string[]): SourceText[] {
   const files: SourceText[] = [];
-  for (const path of [...new Set(listed)].filter(isSource).sort()) {
+  for (const path of [...new Set(paths)].filter(isSource).sort()) {
     let text: string;
     try {
       text = readFileSync(join(root, path), 'utf8');
@@ -62,21 +68,22 @@ export function workingTree(root: string): SourceText[] {
   return files;
 }
 
-/** Source files as committed at `rev`. */
-export function treeAt(root: string, rev: string): SourceText[] {
-  const blobs = new Map<string, string>();
-  for (const entry of gitText(root, ['ls-tree', '-r', '-z', rev]).split('\0')) {
+/** Source files as committed at `rev`. A path in `unchanged` takes its text from there instead of from Git. */
+export async function treeAt(root: string, rev: string, unchanged: ReadonlyMap<string, SourceText> = new Map()): Promise<SourceText[]> {
+  const files: SourceText[] = [];
+  const blobs: { path: string; id: string }[] = [];
+  for (const entry of (await gitText(root, ['ls-tree', '-r', '-z', rev])).split('\0')) {
     const tab = entry.indexOf('\t');
     const path = entry.slice(tab + 1);
     const [, type, id] = entry.slice(0, tab).split(' ');
-    if (type === 'blob' && id && isSource(path)) blobs.set(path, id);
+    if (type !== 'blob' || !id || !isSource(path)) continue;
+    const file = unchanged.get(path);
+    if (file) files.push(file);
+    else blobs.push({ path, id });
   }
-  const paths = [...blobs.keys()].sort();
-  if (paths.length === 0) return [];
-  const out = git(root, ['cat-file', '--batch'], paths.map((path) => blobs.get(path)).join('\n') + '\n');
-  const files: SourceText[] = [];
+  const out = blobs.length > 0 ? await git(root, ['cat-file', '--batch'], blobs.map(({ id }) => id).join('\n') + '\n') : Buffer.alloc(0);
   let offset = 0;
-  for (const path of paths) {
+  for (const { path } of blobs) {
     const headerEnd = out.indexOf(0x0a, offset);
     const header = out.subarray(offset, headerEnd).toString();
     const size = Number(header.split(' ')[2]);
@@ -85,54 +92,55 @@ export function treeAt(root: string, rev: string): SourceText[] {
     offset = headerEnd + 1 + size + 1;
     if (isScannable(text)) files.push({ path, text });
   }
-  return files;
+  return files.sort((a, b) => (a.path < b.path ? -1 : 1));
 }
 
 /** The remote's default branch, or the first common default-branch name that exists, since a clone can lack `origin/HEAD`. */
-export function defaultBase(root: string): string {
+export async function defaultBase(root: string): Promise<string> {
   try {
-    return gitText(root, ['rev-parse', '--abbrev-ref', 'origin/HEAD']).trim();
+    return (await gitText(root, ['rev-parse', '--abbrev-ref', 'origin/HEAD'])).trim();
   } catch {
-    const found = ['origin/main', 'origin/master', 'main', 'master'].find((ref) => {
+    for (const ref of ['origin/main', 'origin/master', 'main', 'master']) {
       try {
-        gitText(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-        return true;
+        await gitText(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+        return ref;
       } catch {
-        return false;
+        continue;
       }
-    });
-    if (found) return found;
+    }
     throw new Error('no default branch found: pass --base <ref>');
   }
 }
 
-export function mergeBase(root: string, base: string): string {
-  return gitText(root, ['merge-base', 'HEAD', base]).trim();
+export async function mergeBase(root: string, base: string): Promise<string> {
+  return (await gitText(root, ['merge-base', 'HEAD', base])).trim();
 }
 
-export function revParse(root: string, rev: string): string {
-  return gitText(root, ['rev-parse', rev]).trim();
+export async function revParse(root: string, rev: string): Promise<string> {
+  return (await gitText(root, ['rev-parse', rev])).trim();
 }
 
-/** What the working tree adds or edits since `since`, uncommitted and untracked files included. */
-export function changedPathsSince(root: string, since: string): ChangedPath[] {
+/**
+ * What tracked files in the working tree add, edit or delete since `since`, uncommitted changes included. `gone` holds
+ * the old paths whose text differs now or is no longer there.
+ */
+export async function changedPathsSince(root: string, since: string): Promise<{ changes: ChangedPath[]; gone: Set<string> }> {
   const changes: ChangedPath[] = [];
-  const fields = gitText(root, ['diff', '--name-status', '-z', '--find-renames', '--diff-filter=AMR', since]).split('\0').values();
+  const gone = new Set<string>();
+  const fields = (await gitText(root, ['diff', '--name-status', '-z', '--find-renames', since])).split('\0').values();
   for (const status of fields) {
     if (!status) break;
     const path = fields.next().value;
     const newPath = status.startsWith('R') ? fields.next().value : path;
     if (path === undefined || newPath === undefined) throw new Error('incomplete git diff path record');
-    changes.push({ oldPath: status === 'A' ? null : path, newPath });
+    if (status !== 'A') gone.add(path);
+    if (/^[AMR]/.test(status)) changes.push({ oldPath: status === 'A' ? null : path, newPath });
   }
-  for (const path of gitText(root, ['ls-files', '-z', '--others', '--exclude-standard']).split('\0')) {
-    if (path !== '') changes.push({ oldPath: null, newPath: path });
-  }
-  return changes;
+  return { changes, gone };
 }
 
-export function lineHunks(root: string, since: string, oldPath: string, newPath: string): Hunk[] {
-  const patch = gitText(root, [
+export async function lineHunks(root: string, since: string, oldPath: string, newPath: string): Promise<Hunk[]> {
+  const patch = await gitText(root, [
     '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--unified=0', `${since}:${oldPath}`, '--', newPath,
   ]);
   return [...patch.matchAll(/(?:^|\n)@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/g)].map((hunk) => ({
@@ -175,10 +183,10 @@ export function newLineOf(change: FileChange | undefined, oldLine: number): numb
 }
 
 /** The repository's GitHub web address, when its origin is on GitHub. */
-export function githubUrl(root: string): string | null {
+export async function githubUrl(root: string): Promise<string | null> {
   let remote: string;
   try {
-    remote = gitText(root, ['remote', 'get-url', 'origin']).trim();
+    remote = (await gitText(root, ['remote', 'get-url', 'origin'])).trim();
   } catch {
     return null;
   }

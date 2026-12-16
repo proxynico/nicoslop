@@ -88,7 +88,7 @@ function save(path: string, scans: Map<string, Scan>): void {
  * Runs `work` with a scanner that reuses the scans the last run in this repository or one of its worktrees saved, then
  * saves the ones this run used. The TypeScript parser loads only when a text has no saved scan.
  */
-export function withScanner<T>(gitDir: string, work: (scan: Scanner) => T): T {
+export async function withScanner<T>(gitDir: string, work: (scan: Scanner) => T | Promise<T>): Promise<T> {
   const path = join(tmpdir(), 'nicoslop', `${Bun.hash(gitDir).toString(36)}.scans`);
   const saved = load(path);
   const used = new Map<string, Scan>();
@@ -97,7 +97,7 @@ export function withScanner<T>(gitDir: string, work: (scan: Scanner) => T): T {
     const parser: { scanFile: typeof scanFile } = require('./scan');
     return parser.scanFile(file, assumed);
   };
-  const result = work((files, assumed) =>
+  const result = await work((files, assumed) =>
     files.map((file) => {
       if (assumed) return { ...file, ...parse(file, assumed) };
       const key = `${file.path.slice(file.path.lastIndexOf('.'))}:${Bun.hash(file.text)}`;

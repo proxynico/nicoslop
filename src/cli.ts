@@ -12,14 +12,15 @@ import {
   githubUrl,
   isSource,
   lineHunks,
+  listFiles,
   mergeBase,
   mostlyAdded,
   newLineOf,
+  readSources,
   repoAt,
   revParse,
   type SourceText,
   treeAt,
-  workingTree,
 } from './git';
 import { renderPage, type RepoReport } from './page';
 import { type Assume, type FileScan, lineOf, type Scanner, scanWithDrafts, withScanner } from './saved';
@@ -143,18 +144,15 @@ function appendByKind<T extends { cluster: Cluster }>(lines: string[], items: T[
 type Row = Span & { edited: boolean };
 
 /**
- * Copy groups at the merge base that the change edits in some places and leaves alone in others. A copy whose file the
- * change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
+ * Copy groups at the merge base, `before`, that the change edits in some places and leaves alone in others. A copy whose
+ * file the change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
  */
-function editedInPart(scan: Scanner, root: string, since: string, paths: ChangedPath[], changeAt: (newPath: string) => FileChange | undefined, scans: FileScan[]): { cluster: Cluster; lines: number; rows: Row[] }[] {
-  const scannedPaths = new Set(scans.map((scan) => scan.path));
-  if (!paths.some((p) => p.oldPath !== null && scannedPaths.has(p.newPath))) return [];
-  const newPathOf = new Map(paths.flatMap((p) => (p.oldPath === null ? [] : [[p.oldPath, p.newPath] as const])));
-  return findClusters(scan(treeAt(root, since)), { loose: false }).flatMap((cluster) => {
+function editedInPart(before: Cluster[], newPathOf: Map<string, string>, scannedPaths: Set<string>, changes: Map<string, FileChange>): { cluster: Cluster; lines: number; rows: Row[] }[] {
+  return before.flatMap((cluster) => {
     const rows = cluster.places.flatMap((place): Row[] => {
       const path = newPathOf.get(place.path) ?? place.path;
       if (!scannedPaths.has(path)) return [];
-      const change = newPathOf.has(place.path) ? changeAt(path) : undefined;
+      const change = newPathOf.has(place.path) ? changes.get(path) : undefined;
       const edited = editsWithin(change, place.startLine, place.endLine);
       const startLine = newLineOf(change, place.startLine);
       const endLine = Math.max(startLine, newLineOf(change, place.endLine));
@@ -167,30 +165,37 @@ function editedInPart(scan: Scanner, root: string, since: string, paths: Changed
   });
 }
 
-function runDiff(scan: Scanner, root: string, base: string): Report {
-  const since = mergeBase(root, base);
-  const paths = changedPathsSince(root, since);
+async function runDiff(scan: Scanner, root: string, base: string, since: string): Promise<Report> {
+  const [{ paths: listed, untracked }, { changes: edits, gone }] = await Promise.all([listFiles(root), changedPathsSince(root, since)]);
+  const paths = [...edits, ...untracked.map((newPath): ChangedPath => ({ oldPath: null, newPath }))];
   if (!paths.some((p) => isSource(p.newPath))) return { text: `nicoslop: no code changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
-  const scans = scan(workingTree(root));
-  const scannedPaths = new Set(scans.map((scan) => scan.path));
-  // Git's line changes are read only for the files a copy group reaches.
+  const tree = readSources(root, listed);
+  const scannedPaths = new Set(tree.map((file) => file.path));
+  const newPathOf = new Map(paths.flatMap((p) => (p.oldPath === null ? [] : [[p.oldPath, p.newPath] as const])));
+  const unchanged = new Map(tree.flatMap((file) => (gone.has(file.path) ? [] : [[file.path, file] as const])));
+  const old = [...newPathOf.values()].some((path) => scannedPaths.has(path)) ? await treeAt(root, since, unchanged) : [];
+  const scans = scan(tree);
   const byNew = new Map(paths.map((p) => [p.newPath, p]));
-  const changes = new Map<string, FileChange>();
-  const changeAt = (newPath: string): FileChange | undefined => {
-    const path = byNew.get(newPath);
-    if (!path) return undefined;
-    const known = changes.get(newPath);
-    if (known) return known;
-    const { oldPath } = path;
-    const change = { oldPath, newPath, hunks: oldPath !== null && scannedPaths.has(newPath) ? lineHunks(root, since, oldPath, newPath) : [] };
-    changes.set(newPath, change);
-    return change;
-  };
-  const added = findClusters(scans, { looseTouching: (path) => byNew.has(path) }).flatMap((cluster) => {
-    const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changeAt(place.path), place.startLine, place.endLine) }));
+  const clusters = findClusters(scans, { looseTouching: (path) => byNew.has(path) });
+  const before = findClusters(scan(old), { loose: false });
+  // Git's line changes are read only for the files a copy group reaches.
+  const pathsIn = (groups: Cluster[]): string[] => groups.flatMap((cluster) => cluster.places.map((place) => place.path));
+  const reached = new Set([...pathsIn(clusters), ...pathsIn(before).map((path) => newPathOf.get(path) ?? path)]);
+  const changes = new Map(
+    await Promise.all(
+      [...byNew.values()]
+        .filter(({ newPath }) => reached.has(newPath))
+        .map(async ({ oldPath, newPath }): Promise<[string, FileChange]> => {
+          const hunks = oldPath !== null && scannedPaths.has(newPath) ? await lineHunks(root, since, oldPath, newPath) : [];
+          return [newPath, { oldPath, newPath, hunks }];
+        }),
+    ),
+  );
+  const added = clusters.flatMap((cluster) => {
+    const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changes.get(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });
-  const partial = editedInPart(scan, root, since, paths, changeAt, scans);
+  const partial = editedInPart(before, newPathOf, scannedPaths, changes);
   const entries = (loose: boolean): object[] =>
     added
       .filter(({ cluster }) => isLoose(cluster) === loose)
@@ -227,8 +232,8 @@ function runDiff(scan: Scanner, root: string, base: string): Report {
   return { text: lines.join('\n'), json, found };
 }
 
-function runRepo(scan: Scanner, root: string, limit: number): Report {
-  const scans = scan(workingTree(root));
+async function runRepo(scan: Scanner, root: string, limit: number): Promise<Report> {
+  const scans = scan(readSources(root, (await listFiles(root)).paths));
   const clusters = findClusters(scans);
   const count = (kind: Cluster['kind']): number => clusters.filter((c) => c.kind === kind).length;
   const json = {
@@ -265,9 +270,9 @@ function parseTarget(target: string): { file: string; from: number | null; to: n
  * function and inside an object literal, so top-level code, a function body's statements and a fragment of
  * properties each parse the way the repo's copy does.
  */
-function runLike(scan: Scanner, root: string, target: string): Report {
+async function runLike(scan: Scanner, root: string, target: string): Promise<Report> {
   const { file, from, to } = parseTarget(target);
-  const tree = workingTree(root);
+  const tree = readSources(root, (await listFiles(root)).paths);
   const rel = file === '-' ? null : relative(realpathSync(root), realpathSync(resolve(file)));
   const inRepo = rel !== null && tree.some((f) => f.path === rel);
   const label = inRepo ? rel : file === '-' ? '(stdin)' : file;
@@ -374,37 +379,36 @@ function runLike(scan: Scanner, root: string, target: string): Report {
   return { text: lines.join('\n'), json, found };
 }
 
-function runPage(dirs: string[], out: string | undefined): string {
-  const repos: RepoReport[] = dirs.map((dir) => {
-    const { root, gitDir } = repoAt(resolve(dir));
-    const branch = defaultBase(root);
-    const rev = revParse(root, branch);
-    const files = treeAt(root, rev);
-    const url = githubUrl(root);
-    return {
+async function runPage(dirs: string[], out: string | undefined): Promise<string> {
+  const repos: RepoReport[] = [];
+  for (const dir of dirs) {
+    const { root, gitDir } = await repoAt(resolve(dir));
+    const branch = await defaultBase(root);
+    const rev = await revParse(root, branch);
+    const files = await treeAt(root, rev);
+    const url = await githubUrl(root);
+    repos.push({
       name: url ? (url.split('/').pop() ?? basename(root)) : basename(root),
       url,
       branch: branch.replace(/^origin\//, ''),
       rev,
       files: files.length,
       texts: new Map(files.map((f) => [f.path, f.text])),
-      clusters: withScanner(gitDir, (scan) => findClusters(scan(files))),
-    };
-  });
+      clusters: await withScanner(gitDir, (scan) => findClusters(scan(files))),
+    });
+  }
   const path = resolve(out ?? join(tmpdir(), 'nicoslop', 'nicoslop-copies.html'));
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, renderPage(repos, new Date()));
   return path;
 }
 
-function inRepo(run: (scan: Scanner, root: string) => Report, json: boolean): void {
-  const { root, gitDir } = repoAt(process.cwd());
-  const report = withScanner(gitDir, (scan) => run(scan, root));
+function print(report: Report, json: boolean): void {
   console.log(json ? JSON.stringify(report.json, null, 2) : report.text);
   if (report.found) process.exitCode = 1;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const args = Bun.argv.slice(2);
   if (args[0] === '-C') {
     const dir = args[1];
@@ -413,22 +417,30 @@ function main(): void {
     args.splice(0, 2);
   }
   const command = parseArgs(args);
+  const cwd = process.cwd();
   switch (command.kind) {
     case 'help':
       console.log(USAGE);
       return;
-    case 'repo':
-      inRepo((scan, root) => runRepo(scan, root, command.limit), command.json);
+    case 'repo': {
+      const { root, gitDir } = await repoAt(cwd);
+      print(await withScanner(gitDir, (scan) => runRepo(scan, root, command.limit)), command.json);
       return;
-    case 'like':
-      inRepo((scan, root) => runLike(scan, root, command.target), command.json);
+    }
+    case 'like': {
+      const { root, gitDir } = await repoAt(cwd);
+      print(await withScanner(gitDir, (scan) => runLike(scan, root, command.target)), command.json);
       return;
+    }
     case 'page':
-      console.log(runPage(command.repos, command.out));
+      console.log(await runPage(command.repos, command.out));
       return;
-    case 'diff':
-      inRepo((scan, root) => runDiff(scan, root, command.base ?? defaultBase(root)), command.json);
+    case 'diff': {
+      const base = command.base ?? (await defaultBase(cwd));
+      const [{ root, gitDir }, since] = await Promise.all([repoAt(cwd), mergeBase(cwd, base)]);
+      print(await withScanner(gitDir, (scan) => runDiff(scan, root, base, since)), command.json);
       return;
+    }
     default: {
       const _exhaustive: never = command;
       return _exhaustive;
@@ -437,7 +449,7 @@ function main(): void {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   console.error(`nicoslop: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(2);
