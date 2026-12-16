@@ -91,7 +91,7 @@ function save(path: string, scans: Map<string, Scan>): void {
   try {
     mkdirSync(FOLDER, { recursive: true, mode: 0o700 });
     if (!isPrivate(FOLDER)) return;
-    writeFileSync(draft, Buffer.concat([seal, body]));
+    writeFileSync(draft, Buffer.concat([seal, body]), { mode: 0o600 });
     renameSync(draft, path);
   } catch {
     // Saving only speeds up the next run; this one already has its scans.

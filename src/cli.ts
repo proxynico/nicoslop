@@ -181,7 +181,7 @@ async function runDiff(scan: Scanner, root: string, base: string, since: string)
   // A file still as committed gives its own old text, and Git reads the rest while the working tree is scanned.
   const oldBlobs = [...newPathOf.values()].some((path) => scannedPaths.has(path)) ? blobs : [];
   const textAt = new Map(tree.map((file) => [file.path, file.text]));
-  const kept = new Set(oldBlobs.filter((blob) => isBlob(textAt.get(blob.path) ?? '', blob)).map((blob) => blob.path));
+  const kept = new Set(oldBlobs.filter((blob) => !newPathOf.has(blob.path) && isBlob(textAt.get(blob.path) ?? '', blob)).map((blob) => blob.path));
   const replaced = readBlobs(root, oldBlobs.filter(({ path }) => !kept.has(path)));
   const scans = scan(tree);
   const old = [...tree.filter(({ path }) => kept.has(path)), ...(await replaced)].sort(byPath);
