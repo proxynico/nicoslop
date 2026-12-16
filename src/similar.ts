@@ -244,6 +244,10 @@ function align(scans: FileScan[], content: Content[], a: Occ, b: Occ): Match {
   if (Math.min(n, m) < MIN_SUPPORT * longer || longer > MAX_CONTENT || longer === 0) return none;
   const aCodes = A.codes.subarray(aFrom, aTo);
   const bCodes = B.codes.subarray(bFrom, bTo);
+  // A first alignment lets any local name match any other, and counts how often each pair of names lines up. The
+  // second can only match fewer, so a pair this one already rules out stops here.
+  const loose = lcs(n, m, (i, j) => aCodes[i] === bCodes[j]);
+  if (loose.length < MIN_SUPPORT * longer) return none;
   const localNames = (scan: FileScan | undefined, c: Content, from: number, length: number): (string | undefined)[] =>
     Array.from({ length }, (_, k) => {
       const token = c.tokens[from + k] ?? 0;
@@ -251,10 +255,6 @@ function align(scans: FileScan[], content: Content[], a: Occ, b: Occ): Match {
     });
   const aNames = localNames(scans[a.file], A, aFrom, n);
   const bNames = localNames(scans[b.file], B, bFrom, m);
-  // A first alignment lets any local name match any other, and counts how often each pair of names lines up. The
-  // second can only match fewer, so a pair this one already rules out stops here.
-  const loose = lcs(n, m, (i, j) => aCodes[i] === bCodes[j]);
-  if (loose.length < MIN_SUPPORT * longer) return none;
   const counts = new Map<string, Map<string, number>>();
   for (const { i, j } of loose) {
     const from = aNames[i];
