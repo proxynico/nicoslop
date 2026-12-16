@@ -1,9 +1,10 @@
 import ts from 'typescript';
 
 export const MIN_TOKENS = 60;
+export const MIN_LINES = 5;
 
 /** `isContent` marks names, values and on-screen text, as against keywords and punctuation. */
-export type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean };
+export type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean; isOperation: boolean };
 type Norm = { kind: 'fixed'; text: string } | { kind: 'local'; name: string };
 
 export type Window = {
@@ -60,19 +61,23 @@ function bindingNames(name: ts.BindingName, into: string[]): void {
   }
 }
 
-function isTopLevel(node: ts.Node): boolean {
-  let parent = node.parent;
-  while (parent && (ts.isVariableDeclarationList(parent) || ts.isVariableStatement(parent))) parent = parent.parent;
-  return parent !== undefined && ts.isSourceFile(parent);
+function bindingScope(node: ts.Node): ts.TextRange | undefined {
+  if (ts.isFunctionExpression(node)) return node;
+  if (ts.isTypeParameterDeclaration(node)) {
+    const owner = node.parent;
+    return ts.isFunctionLike(owner) ? { pos: owner.typeParameters?.pos ?? node.pos, end: owner.end } : owner;
+  }
+  const hoisted = ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) && !(node.parent.flags & ts.NodeFlags.BlockScoped);
+  const scope = ts.findAncestor(node.parent, (p) => ts.isFunctionLike(p) ||
+    (!hoisted && (ts.isBlock(p) || ts.isModuleBlock(p) || ts.isCaseBlock(p) || ts.isCatchClause(p) || ts.isIterationStatement(p, false))));
+  // Computed method names run outside the scope of the method's parameters.
+  return ts.isFunctionLike(scope) ? { pos: scope.parameters.pos, end: scope.end } : scope;
 }
 
-/**
- * Names declared inside functions and blocks, which a copy can rename without changing behavior, plus `assumed`
- * names the file uses without declaring them at its top level.
- */
-function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): { locals: Set<string>; topLevel: Set<string> } {
+/** A local can shadow an import without making the import renameable everywhere else. */
+function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>) {
   const topLevel = new Set<string>();
-  const declared: string[] = [];
+  const scopes = new Map<string, ts.TextRange[]>();
   const visit = (node: ts.Node): void => {
     const names: string[] = [];
     if (ts.isParameter(node) || ts.isVariableDeclaration(node)) bindingNames(node.name, names);
@@ -92,13 +97,22 @@ function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): { local
       topLevel.add(node.name.text);
     }
     if (names.length > 0) {
-      if (isTopLevel(node)) for (const name of names) topLevel.add(name);
-      else declared.push(...names);
+      const scope = bindingScope(node);
+      for (const name of names) {
+        if (!scope) topLevel.add(name);
+        else {
+          const list = scopes.get(name) ?? [];
+          list.push(scope);
+          scopes.set(name, list);
+        }
+      }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return { locals: new Set([...declared, ...assumed].filter((name) => !topLevel.has(name))), topLevel };
+  const isLocal = (id: ts.Identifier) =>
+    (assumed.has(id.text) && !topLevel.has(id.text)) || !!scopes.get(id.text)?.some((scope) => scope.pos <= id.pos && id.end <= scope.end);
+  return { locals: new Set(scopes.keys()), topLevel, isLocal };
 }
 
 /** True when the identifier names a property, key, tag, or type, which stays fixed across a nearly identical copy. */
@@ -146,7 +160,7 @@ function isCode(node: ts.Node): boolean {
   return node.kind >= ts.SyntaxKind.FirstKeyword && node.kind <= ts.SyntaxKind.LastKeyword && !DATA_KEYWORDS.has(node.kind);
 }
 
-function collectTokens(sf: ts.SourceFile, locals: ReadonlySet<string>): Token[] {
+function collectTokens(sf: ts.SourceFile, isLocal: (id: ts.Identifier) => boolean): Token[] {
   const tokens: Token[] = [];
   const visit = (node: ts.Node): void => {
     if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
@@ -163,10 +177,11 @@ function collectTokens(sf: ts.SourceFile, locals: ReadonlySet<string>): Token[] 
     const literal = LITERALS.get(node.kind);
     let norm: Norm;
     if (literal && !isJsxContent(node)) norm = { kind: 'fixed', text: literal };
-    else if (ts.isIdentifier(node) && locals.has(node.text) && !isFixedName(node)) norm = { kind: 'local', name: node.text };
+    else if (ts.isIdentifier(node) && isLocal(node) && !isFixedName(node)) norm = { kind: 'local', name: node.text };
     else norm = { kind: 'fixed', text: exact };
     const isContent = ts.isIdentifier(node) || ts.isPrivateIdentifier(node) || ts.isJsxText(node) || literal !== undefined;
-    tokens.push({ start, end: node.end, exact, norm, isCode: isCode(node), isContent });
+    const isOperation = ts.isBinaryExpression(node.parent) || ts.isConditionalExpression(node.parent) || ts.isIfStatement(node.parent);
+    tokens.push({ start, end: node.end, exact, norm, isCode: isCode(node), isContent, isOperation });
   };
   visit(sf);
   return tokens;
@@ -195,6 +210,25 @@ function firstTokenAtOrAfter(tokens: Token[], pos: number): number {
     else high = mid;
   }
   return low;
+}
+
+/** Code touching these lines, including strings which span a line boundary. */
+export function tokensOnLines(scan: FileScan, start: number, count: number): Token[] {
+  if (count === 0) return [];
+  const from = scan.lineStarts[start - 1] ?? scan.text.length;
+  const to = scan.lineStarts[start - 1 + count] ?? scan.text.length;
+  let first = firstTokenAtOrAfter(scan.tokens, from);
+  if ((scan.tokens[first - 1]?.end ?? 0) > from) first--;
+  return scan.tokens.slice(first, firstTokenAtOrAfter(scan.tokens, to));
+}
+
+export function codeOnLines(scan: FileScan, start: number, count: number): string[] {
+  const tokens = tokensOnLines(scan, start, count);
+  return tokens.map(({ start, exact }, i) => {
+    const prev = tokens[i - 1];
+    // Keep line breaks between tokens since a break after return can change the result.
+    return prev && /[\r\n\u2028\u2029]/.test(scan.text.slice(prev.end, start)) ? '\n' + exact : exact;
+  });
 }
 
 export function normText(tokens: Token[], start: number, end: number): string {
@@ -232,8 +266,8 @@ type ScanInput = { path: string; text: string; assumed: ReadonlySet<string> };
 
 function scanFile({ path, text, assumed }: ScanInput): FileScan {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
-  const { locals, topLevel } = declaredNames(sf, assumed);
-  const tokens = collectTokens(sf, locals);
+  const { locals, topLevel, isLocal } = declaredNames(sf, assumed);
+  const tokens = collectTokens(sf, isLocal);
   const windows: Window[] = [];
   const codeBefore = [0];
   for (const token of tokens) codeBefore.push((codeBefore.at(-1) ?? 0) + (token.isCode ? 1 : 0));
@@ -271,7 +305,9 @@ function scanFile({ path, text, assumed }: ScanInput): FileScan {
   };
   visit(sf);
 
-  return { path, text, locals, topLevel, tokens, lineStarts: sf.getLineStarts(), windows };
+  // Git and the report split on LF. TypeScript also counts lone CR and Unicode separators.
+  const lineStarts = sf.getLineStarts().filter((pos) => pos === 0 || text[pos - 1] === '\n');
+  return { path, text, locals, topLevel, tokens, lineStarts, windows };
 }
 
 export function lineOf(scan: FileScan, pos: number): number {

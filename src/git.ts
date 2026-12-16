@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { codeOnLines, type FileScan, MIN_LINES, MIN_TOKENS, tokensOnLines } from './scan';
 
 const SOURCE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const SKIPPED = /(\.d\.[cm]?ts|\.min\.js)$|(^|\/)(_generated|node_modules)\//;
@@ -11,11 +12,11 @@ const MAX_BYTES = 1_000_000;
 
 export type SourceText = { path: string; text: string };
 
-export type Hunk = { oldStart: number; oldCount: number; newStart: number; newCount: number };
+export type Hunk = { oldStart: number; oldCount: number; newStart: number; newCount: number; code: boolean };
 
 /** One file the change adds or edits. `oldPath` is null for a file the merge base doesn't have. */
 export type ChangedPath = { oldPath: string | null; newPath: string };
-export type FileChange = ChangedPath & { hunks: Hunk[] };
+export type FileChange = { oldPath: string | null; after: FileScan; hunks: Hunk[] };
 
 export function git(root: string, args: string[], stdin?: string): Buffer {
   const result = Bun.spawnSync(['git', '-c', 'core.quotePath=false', ...args], {
@@ -52,8 +53,11 @@ export function workingTree(root: string): SourceText[] {
     let text: string;
     try {
       text = readFileSync(join(root, path), 'utf8');
-    } catch {
-      continue;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // The index also lists deleted paths and files replaced by directories.
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') continue;
+      throw error;
     }
     if (isScannable(text)) files.push({ path, text });
   }
@@ -129,47 +133,56 @@ export function changedPathsSince(root: string, since: string): ChangedPath[] {
   return changes;
 }
 
-export function lineHunks(root: string, since: string, oldPath: string, newPath: string): Hunk[] {
+export function lineHunks(root: string, since: string, oldPath: string, before: FileScan | undefined, after: FileScan): Hunk[] {
   const patch = gitText(root, [
-    '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--unified=0', `${since}:${oldPath}`, '--', newPath,
+    '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--text', '--unified=0', `${since}:${oldPath}`, '--', after.path,
   ]);
-  return [...patch.matchAll(/(?:^|\n)@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/g)].map((hunk) => ({
-    oldStart: Number(hunk[1]),
-    oldCount: Number(hunk[2] ?? 1),
-    newStart: Number(hunk[3]),
-    newCount: Number(hunk[4] ?? 1),
-  }));
+  return [...patch.matchAll(/(?:^|\n)@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/g)].map((hunk) => {
+    const oldStart = Number(hunk[1]);
+    const oldCount = Number(hunk[2] ?? 1);
+    const newStart = Number(hunk[3]);
+    const newCount = Number(hunk[4] ?? 1);
+    const old = before && codeOnLines(before, oldStart, oldCount);
+    const next = codeOnLines(after, newStart, newCount);
+    const code = !old || old.length !== next.length || old.some((token, i) => token !== next[i]);
+    return { oldStart, oldCount, newStart, newCount, code };
+  });
 }
 
-/** True when the change added at least half the lines in `startLine..endLine` of the new file: a pasted copy, not an edit to an old one. */
+/** A paste can be most of a match or a whole new stretch extending an existing match. */
 export function mostlyAdded(change: FileChange | undefined, startLine: number, endLine: number): boolean {
   if (!change) return false;
   if (change.oldPath === null) return true;
   let added = 0;
   for (const h of change.hunks) {
-    if (h.newCount === 0) continue;
-    added += Math.max(0, Math.min(endLine, h.newStart + h.newCount - 1) - Math.max(startLine, h.newStart) + 1);
+    if (!h.code || h.newCount === 0) continue;
+    const start = Math.max(startLine, h.newStart);
+    const count = Math.min(endLine, h.newStart + h.newCount - 1) - start + 1;
+    if (h.newCount - h.oldCount >= MIN_LINES && count >= MIN_LINES && tokensOnLines(change.after, start, count).length >= MIN_TOKENS) return true;
+    added += Math.max(0, count);
   }
   return added * 2 >= endLine - startLine + 1;
 }
 
-/** True when the change removes, rewrites, or inserts lines inside `startLine..endLine` of the old file. */
-export function editsWithin(change: FileChange | undefined, startLine: number, endLine: number): boolean {
-  if (!change) return false;
-  return change.hunks.some((h) =>
-    h.oldCount > 0 ? h.oldStart <= endLine && h.oldStart + h.oldCount - 1 >= startLine : h.oldStart >= startLine && h.oldStart < endLine,
-  );
-}
-
-/** Where an old line sits in the new file, when the change leaves that line alone. */
-export function newLineOf(change: FileChange | undefined, oldLine: number): number {
-  if (!change) return oldLine;
-  let shift = 0;
-  for (const h of change.hunks) {
-    const before = h.oldCount > 0 ? h.oldStart + h.oldCount - 1 < oldLine : h.oldStart < oldLine;
-    if (before) shift += h.newCount - h.oldCount;
+/** Map both edges together. A deletion can trim either edge or remove the whole copy. */
+export function currentLines(change: FileChange | undefined, first: number, last: number) {
+  let startLine = first;
+  let endLine = last;
+  let edited = false;
+  for (const h of change?.hunks ?? []) {
+    const start = h.oldStart + (h.oldCount === 0 ? 1 : 0);
+    const end = start + h.oldCount - 1;
+    const shift = h.newCount - h.oldCount;
+    if (end < first) {
+      startLine += shift;
+      endLine += shift;
+    } else if (start <= last) {
+      if (start <= first) startLine = h.newStart + (h.newCount === 0 ? 1 : 0);
+      endLine = end >= last ? h.newStart + Math.max(0, h.newCount - 1) : endLine + shift;
+      edited ||= h.code;
+    }
   }
-  return oldLine + shift;
+  if (endLine >= startLine) return { startLine, endLine, edited };
 }
 
 /** The repository's GitHub web address, when its origin is on GitHub. */
