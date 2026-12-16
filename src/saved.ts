@@ -90,8 +90,8 @@ export function loadParser(): { scanFile: typeof scanFile } {
 }
 
 /**
- * Runs `work` with a scanner that reuses the scans the last run in this repository or one of its worktrees saved, then
- * saves the ones this run used. The TypeScript parser loads only when a text has no saved scan.
+ * Runs `work` with a scanner that reuses the scans earlier runs in this repository and its worktrees saved, then saves
+ * any new ones. The TypeScript parser loads only when a text has no saved scan.
  */
 export async function withScanner<T>(gitDir: string, work: (scan: Scanner) => T | Promise<T>): Promise<T> {
   const path = join(tmpdir(), 'nicoslop', `${Bun.hash(gitDir).toString(36)}.scans`);
@@ -111,7 +111,11 @@ export async function withScanner<T>(gitDir: string, work: (scan: Scanner) => T 
       return { ...file, ...scan };
     }),
   );
-  if (grew) save(path, used);
+  if (grew) {
+    // Scans this run didn't need stay for other branches, newest first, up to as many again as it used.
+    const others = [...saved].filter(([key]) => !used.has(key)).slice(0, used.size);
+    save(path, new Map([...used, ...others]));
+  }
   return result;
 }
 
