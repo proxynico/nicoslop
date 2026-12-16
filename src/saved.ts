@@ -10,6 +10,9 @@ export const SYNTAX = 0;
 export const CONTENT = 1;
 export const LOCAL = 2;
 
+export const MIN_TOKENS = 60;
+export const MIN_LINES = 5;
+
 /** A stretch of whole items in one list, long enough to compare. `norm` hashes its code with local names and values replaced. */
 export type Window = {
   list: number;
@@ -30,6 +33,8 @@ export type Scan = {
   ends: Uint32Array;
   /** Per token: LOCAL for a local name, CONTENT for other names, values and on-screen text, SYNTAX for keywords and punctuation. */
   kinds: Uint8Array;
+  /** Per token: 1 inside a calculation or condition. */
+  operations: Uint8Array;
   lineStarts: Uint32Array;
   windows: Window[];
 };
@@ -55,6 +60,25 @@ export function countBefore(sorted: Uint32Array, pos: number): number {
 
 export function lineOf({ lineStarts }: FileScan, pos: number): number {
   return countBefore(lineStarts, pos + 1);
+}
+
+/** The tokens `from` up to `to` that touch these lines, including strings which span a line boundary. */
+export function tokensOnLines({ text, starts, ends, lineStarts }: FileScan, start: number, count: number): { from: number; to: number } {
+  if (count === 0) return { from: 0, to: 0 };
+  const from = lineStarts[start - 1] ?? text.length;
+  const to = lineStarts[start - 1 + count] ?? text.length;
+  const first = countBefore(starts, from);
+  return { from: (ends[first - 1] ?? 0) > from ? first - 1 : first, to: countBefore(starts, to) };
+}
+
+export function codeOnLines(scan: FileScan, start: number, count: number): string[] {
+  const { from, to } = tokensOnLines(scan, start, count);
+  return Array.from({ length: Math.max(0, to - from) }, (_, i) => {
+    const token = from + i;
+    const exact = tokenText(scan, token);
+    // Keep line breaks between tokens since a break after return can change the result.
+    return i > 0 && /[\r\n\u2028\u2029]/.test(scan.text.slice(scan.ends[token - 1], scan.starts[token])) ? '\n' + exact : exact;
+  });
 }
 
 /** Scans `files`, each a pure function of its text, file type and `assumed` names. */

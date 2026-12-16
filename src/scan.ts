@@ -1,12 +1,10 @@
 import type TS from 'typescript';
 import type { SourceText } from './git';
-import { CONTENT, countBefore, LOCAL, type Scan, SYNTAX, type Window } from './saved';
+import { CONTENT, countBefore, LOCAL, MIN_TOKENS, type Scan, SYNTAX, type Window } from './saved';
 import { ts } from './parser';
 
-const MIN_TOKENS = 60;
-
 /** `isContent` marks names, values and on-screen text, as against keywords and punctuation. */
-type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean };
+type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean; isOperation: boolean };
 type Norm = { kind: 'fixed'; text: string } | { kind: 'local'; name: string };
 
 const LITERALS = new Map<TS.SyntaxKind, string>([
@@ -42,19 +40,23 @@ function bindingNames(name: TS.BindingName, into: string[]): void {
   }
 }
 
-function isTopLevel(node: TS.Node): boolean {
-  let parent = node.parent;
-  while (parent && (ts.isVariableDeclarationList(parent) || ts.isVariableStatement(parent))) parent = parent.parent;
-  return parent !== undefined && ts.isSourceFile(parent);
+function bindingScope(node: TS.Node): TS.TextRange | undefined {
+  if (ts.isFunctionExpression(node)) return node;
+  if (ts.isTypeParameterDeclaration(node)) {
+    const owner = node.parent;
+    return ts.isFunctionLike(owner) ? { pos: owner.typeParameters?.pos ?? node.pos, end: owner.end } : owner;
+  }
+  const hoisted = ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) && !(node.parent.flags & ts.NodeFlags.BlockScoped);
+  const scope = ts.findAncestor(node.parent, (p) => ts.isFunctionLike(p) ||
+    (!hoisted && (ts.isBlock(p) || ts.isModuleBlock(p) || ts.isCaseBlock(p) || ts.isCatchClause(p) || ts.isIterationStatement(p, false))));
+  // Computed method names run outside the scope of the method's parameters.
+  return ts.isFunctionLike(scope) ? { pos: scope.parameters.pos, end: scope.end } : scope;
 }
 
-/**
- * Names declared inside functions and blocks, which a copy can rename without changing behavior, plus `assumed`
- * names the file uses without declaring them at its top level.
- */
-function declaredNames(sf: TS.SourceFile, assumed: ReadonlySet<string>): { locals: Set<string>; topLevel: Set<string> } {
+/** A local can shadow an import without making the import renameable everywhere else. */
+function declaredNames(sf: TS.SourceFile, assumed: ReadonlySet<string>) {
   const topLevel = new Set<string>();
-  const declared: string[] = [];
+  const scopes = new Map<string, TS.TextRange[]>();
   const visit = (node: TS.Node): void => {
     const names: string[] = [];
     if (ts.isParameter(node) || ts.isVariableDeclaration(node)) bindingNames(node.name, names);
@@ -74,13 +76,22 @@ function declaredNames(sf: TS.SourceFile, assumed: ReadonlySet<string>): { local
       topLevel.add(node.name.text);
     }
     if (names.length > 0) {
-      if (isTopLevel(node)) for (const name of names) topLevel.add(name);
-      else declared.push(...names);
+      const scope = bindingScope(node);
+      for (const name of names) {
+        if (!scope) topLevel.add(name);
+        else {
+          const list = scopes.get(name) ?? [];
+          list.push(scope);
+          scopes.set(name, list);
+        }
+      }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return { locals: new Set([...declared, ...assumed].filter((name) => !topLevel.has(name))), topLevel };
+  const isLocal = (id: TS.Identifier) =>
+    (assumed.has(id.text) && !topLevel.has(id.text)) || !!scopes.get(id.text)?.some((scope) => scope.pos <= id.pos && id.end <= scope.end);
+  return { locals: new Set(scopes.keys()), topLevel, isLocal };
 }
 
 /** True when the identifier names a property, key, tag, or type, which stays fixed across a nearly identical copy. */
@@ -128,7 +139,7 @@ function isCode(node: TS.Node): boolean {
   return node.kind >= ts.SyntaxKind.FirstKeyword && node.kind <= ts.SyntaxKind.LastKeyword && !DATA_KEYWORDS.has(node.kind);
 }
 
-function collectTokens(sf: TS.SourceFile, locals: ReadonlySet<string>): Token[] {
+function collectTokens(sf: TS.SourceFile, isLocal: (id: TS.Identifier) => boolean): Token[] {
   const tokens: Token[] = [];
   const visit = (node: TS.Node): void => {
     if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
@@ -145,10 +156,11 @@ function collectTokens(sf: TS.SourceFile, locals: ReadonlySet<string>): Token[] 
     const literal = LITERALS.get(node.kind);
     let norm: Norm;
     if (literal && !isJsxContent(node)) norm = { kind: 'fixed', text: literal };
-    else if (ts.isIdentifier(node) && locals.has(node.text) && !isFixedName(node)) norm = { kind: 'local', name: node.text };
+    else if (ts.isIdentifier(node) && isLocal(node) && !isFixedName(node)) norm = { kind: 'local', name: node.text };
     else norm = { kind: 'fixed', text: exact };
     const isContent = ts.isIdentifier(node) || ts.isPrivateIdentifier(node) || ts.isJsxText(node) || literal !== undefined;
-    tokens.push({ start, end: node.end, exact, norm, isCode: isCode(node), isContent });
+    const isOperation = ts.isBinaryExpression(node.parent) || ts.isConditionalExpression(node.parent) || ts.isIfStatement(node.parent);
+    tokens.push({ start, end: node.end, exact, norm, isCode: isCode(node), isContent, isOperation });
   };
   visit(sf);
   return tokens;
@@ -191,8 +203,8 @@ function normText(tokens: Token[], start: number, end: number): string {
 /** `assumed` names count as local when the text uses them without declaring them at its top level. */
 export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string>): Scan {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
-  const { locals, topLevel } = declaredNames(sf, assumed);
-  const tokens = collectTokens(sf, locals);
+  const { locals, topLevel, isLocal } = declaredNames(sf, assumed);
+  const tokens = collectTokens(sf, isLocal);
   const starts = Uint32Array.from(tokens, (token) => token.start);
   const windows: Window[] = [];
   let lists = 0;
@@ -238,7 +250,9 @@ export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string
     starts,
     ends: Uint32Array.from(tokens, (token) => token.end),
     kinds: Uint8Array.from(tokens, (token) => (token.norm.kind === 'local' ? LOCAL : token.isContent ? CONTENT : SYNTAX)),
-    lineStarts: Uint32Array.from(sf.getLineStarts()),
+    operations: Uint8Array.from(tokens, (token) => (token.isOperation ? 1 : 0)),
+    // Git and the report split on LF. TypeScript also counts lone CR and Unicode separators.
+    lineStarts: Uint32Array.from(sf.getLineStarts().filter((pos) => pos === 0 || text[pos - 1] === '\n')),
     windows,
   };
 }

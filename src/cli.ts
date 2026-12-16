@@ -2,14 +2,14 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { type Cluster, findClusters, isLoose, kindName, MIN_LINES, MIN_LOOSE_LINES, type Place } from './clusters';
+import { type Cluster, findClusters, isLoose, kindName, MIN_LOOSE_LINES, type Place } from './clusters';
 import {
   blobsAt,
   byPath,
   type ChangedPath,
   changedPathsSince,
+  currentLines,
   defaultBase,
-  editsWithin,
   type FileChange,
   githubUrl,
   isBlob,
@@ -18,7 +18,6 @@ import {
   listFiles,
   mergeBase,
   mostlyAdded,
-  newLineOf,
   readBlobs,
   readSources,
   repoAt,
@@ -26,7 +25,7 @@ import {
   type SourceText,
 } from './git';
 import { renderPage, type RepoReport } from './page';
-import { type Assume, type FileScan, lineOf, loadParser, type Scanner, scanWithDrafts, withScanner } from './saved';
+import { type Assume, type FileScan, lineOf, loadParser, MIN_LINES, MIN_TOKENS, type Scanner, scanWithDrafts, tokensOnLines, withScanner } from './saved';
 
 const USAGE = `nicoslop finds copied code in a git repository's TypeScript and JavaScript.
 
@@ -149,54 +148,38 @@ type Row = Span & { edited: boolean };
 /** Git processes that read line changes side by side, so a huge branch stays inside a shell's open-file limit. */
 const GIT_AT_ONCE = 8;
 
-/**
- * Copy groups at the merge base, `before`, that the change edits in some places and leaves alone in others. A copy whose
- * file the change deletes is left out, and `lines` counts only the rows that remain, so the group's numbers match its list.
- */
-function editedInPart(before: Cluster[], newPathOf: Map<string, string>, scannedPaths: Set<string>, changes: Map<string, FileChange>): { cluster: Cluster; lines: number; rows: Row[] }[] {
-  return before.flatMap((cluster) => {
-    const rows = cluster.places.flatMap((place): Row[] => {
-      const path = newPathOf.get(place.path) ?? place.path;
-      if (!scannedPaths.has(path)) return [];
-      const change = newPathOf.has(place.path) ? changes.get(path) : undefined;
-      const edited = editsWithin(change, place.startLine, place.endLine);
-      const startLine = newLineOf(change, place.startLine);
-      const endLine = Math.max(startLine, newLineOf(change, place.endLine));
-      return [{ path, startLine, endLine, edited }];
-    });
-    const edited = rows.filter((r) => r.edited);
-    const untouched = rows.filter((r) => !r.edited);
-    const lines = Math.max(...rows.map((r) => r.endLine - r.startLine + 1));
-    return edited.length > 0 && untouched.length > 0 ? [{ cluster, lines, rows: [...edited, ...untouched] }] : [];
-  });
-}
-
 async function runDiff(scan: Scanner, root: string, base: string, since: string): Promise<Report> {
   const [{ paths: listed, untracked }, edits, blobs] = await Promise.all([listFiles(root), changedPathsSince(root, since), blobsAt(root, since)]);
   const paths = [...edits, ...untracked.map((newPath): ChangedPath => ({ oldPath: null, newPath }))];
   if (!paths.some((p) => isSource(p.newPath))) return { text: `nicoslop: no code changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
   const tree = readSources(root, listed);
-  const scannedPaths = new Set(tree.map((file) => file.path));
-  const newPathOf = new Map(paths.flatMap((p) => (p.oldPath === null ? [] : [[p.oldPath, p.newPath] as const])));
-  // A file still as committed gives its own old text, and Git reads the rest while the working tree is scanned.
-  const oldBlobs = [...newPathOf.values()].some((path) => scannedPaths.has(path)) ? blobs : [];
   const textAt = new Map(tree.map((file) => [file.path, file.text]));
+  const newPathOf = new Map<string, string>();
+  for (const { oldPath, newPath } of paths) {
+    if (oldPath !== null && textAt.has(newPath)) newPathOf.set(oldPath, newPath);
+  }
+  // A file still as committed gives its own old text, and Git reads the rest while the working tree is scanned.
+  const oldBlobs = newPathOf.size ? blobs : [];
   const kept = new Set(oldBlobs.filter((blob) => !newPathOf.has(blob.path) && isBlob(textAt.get(blob.path) ?? '', blob)).map((blob) => blob.path));
   const replaced = readBlobs(root, oldBlobs.filter(({ path }) => !kept.has(path)));
   const scans = scan(tree);
-  const old = [...tree.filter(({ path }) => kept.has(path)), ...(await replaced)].sort(byPath);
+  const before = scan([...tree.filter(({ path }) => kept.has(path)), ...(await replaced)].sort(byPath));
+  const current = new Map(scans.map((scan) => [scan.path, scan]));
+  const previous = new Map(before.map((scan) => [scan.path, scan]));
   const byNew = new Map(paths.map((p) => [p.newPath, p]));
   const clusters = findClusters(scans, { looseTouching: (path) => byNew.has(path) });
-  const before = findClusters(scan(old), { loose: false });
+  const oldClusters = findClusters(before, { loose: false });
   // Git's line changes are read only for the files a copy group reaches.
   const pathsIn = (groups: Cluster[]): string[] => groups.flatMap((cluster) => cluster.places.map((place) => place.path));
-  const reached = new Set([...pathsIn(clusters), ...pathsIn(before).map((path) => newPathOf.get(path) ?? path)]);
+  const reached = new Set([...pathsIn(clusters), ...pathsIn(oldClusters).map((path) => newPathOf.get(path) ?? path)]);
   const changes = new Map<string, FileChange>();
   const toRead = [...byNew.values()].filter(({ newPath }) => reached.has(newPath)).values();
   const read = async (): Promise<void> => {
     for (const { oldPath, newPath } of toRead) {
-      const hunks = oldPath !== null && scannedPaths.has(newPath) ? await lineHunks(root, since, oldPath, newPath) : [];
-      changes.set(newPath, { oldPath, newPath, hunks });
+      const after = current.get(newPath);
+      if (!after) continue;
+      const hunks = oldPath === null ? [] : await lineHunks(root, since, oldPath, previous.get(oldPath), after);
+      changes.set(newPath, { oldPath, after, hunks });
     }
   };
   await Promise.all(Array.from({ length: GIT_AT_ONCE }, read));
@@ -204,7 +187,27 @@ async function runDiff(scan: Scanner, root: string, base: string, since: string)
     const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changes.get(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });
-  const partial = editedInPart(before, newPathOf, scannedPaths, changes);
+  const partial = oldClusters.flatMap((cluster) => {
+    const rows = cluster.places.flatMap((place): Row[] => {
+      const path = newPathOf.get(place.path) ?? place.path;
+      const scan = current.get(path);
+      if (!scan) return [];
+      const change = newPathOf.has(place.path) ? changes.get(path) : undefined;
+      const lines = currentLines(change, place.startLine, place.endLine);
+      if (!lines) return [];
+      if (lines.edited) {
+        // A shortened calculation or condition still needs review, even below the new-copy minimum.
+        const { from, to } = tokensOnLines(scan, lines.startLine, lines.endLine - lines.startLine + 1);
+        if (to - from < MIN_TOKENS && (to - from) * 2 < place.tokens.length && !scan.operations.subarray(from, to).includes(1)) return [];
+      }
+      return [{ path, ...lines }];
+    });
+    const edited = rows.filter((r) => r.edited);
+    const untouched = rows.filter((r) => !r.edited);
+    if (!edited.length || !untouched.length) return [];
+    const lines = Math.max(...rows.map((r) => r.endLine - r.startLine + 1));
+    return [{ cluster, lines, rows: [...edited, ...untouched] }];
+  });
   const entries = (loose: boolean): object[] =>
     added
       .filter(({ cluster }) => isLoose(cluster) === loose)
@@ -311,25 +314,18 @@ async function runLike(scan: Scanner, root: string, target: string): Promise<Rep
 
   const scans = scanWithDrafts(scan, tree, drafts);
   const scanOf = new Map(scans.map((scan) => [scan.path, scan]));
-  // A draft read in a function or an object is wrapped in code it doesn't have; only the draft's own tokens count.
-  const own = (place: Place): Place['tokens'] => {
-    const range = draftText.get(place.path);
-    return range ? place.tokens.filter((token) => token.start >= range.from && token.end <= range.to) : place.tokens;
-  };
-  const shown = (place: Place): Span[] => {
-    const scan = scanOf.get(place.path);
-    if (!draftText.has(place.path) || !scan) return [{ ...span(place), path: ours.has(place.path) ? label : place.path }];
-    const tokens = own(place);
-    const first = tokens[0];
-    const last = tokens.at(-1);
-    return first && last ? [{ path: label, startLine: lineOf(scan, first.start), endLine: lineOf(scan, last.end - 1) }] : [];
-  };
+  // The extra function or object helps the parser, but contributes no evidence of a match.
+  for (const [path, { from, to }] of draftText) {
+    const scan = scanOf.get(path);
+    if (!scan) continue;
+    scan.windows = scan.windows.filter(({ tokenStart, tokenEnd }) => (scan.starts[tokenStart] ?? 0) >= from && (scan.ends[tokenEnd - 1] ?? Infinity) <= to);
+  }
   // A copy is yours when some of its code, not just a comment beside it, sits in the lines asked about.
   const isYours = (place: Place): boolean => {
     const scan = scanOf.get(place.path);
     if (!scan || !ours.has(place.path)) return false;
     const q = query(place.path);
-    return own(place).some((token) => lineOf(scan, token.start) <= q.endLine && lineOf(scan, token.end - 1) >= q.startLine);
+    return place.tokens.some((token) => lineOf(scan, token.start) <= q.endLine && lineOf(scan, token.end - 1) >= q.startLine);
   };
   const isTheirs = (place: Place): boolean => !ours.has(place.path) || (inRepo && !isYours(place));
   type Reach = { path: string; start: number; end: number };
@@ -345,11 +341,10 @@ async function runLike(scan: Scanner, root: string, target: string): Promise<Rep
       mine = first ? [first] : [];
       places = rest;
     }
-    const yours = [...new Map(mine.flatMap(shown).map((p) => [`${p.startLine}-${p.endLine}`, p])).values()].filter(
+    const yours = [...new Map(mine.map((p) => [`${p.startLine}-${p.endLine}`, { ...span(p), path: label }])).values()].filter(
       (p) => !isLoose(cluster) || length(p) >= MIN_LOOSE_LINES,
     );
     if (yours.length === 0 || places.length === 0) continue;
-    // Counted from the lines shown, so a draft's wrapper adds none.
     const lines = Math.max(...[...yours, ...places].map(length));
     if (lines < MIN_LINES) continue;
     // The readings of a draft can find a match again, or a piece of a bigger one. A match is left out only when
@@ -377,7 +372,7 @@ async function runLike(scan: Scanner, root: string, target: string): Promise<Rep
   };
   const found = matches.some(({ cluster }) => !isLoose(cluster));
   const scope = plural(tree.length, 'file', 'files');
-  if (tooSmall) return { text: `nicoslop: too small to compare (${scope}); it matches stretches of at least 60 tokens and ${MIN_LINES} lines`, json, found };
+  if (tooSmall) return { text: `nicoslop: too small to compare (${scope}); it matches stretches of at least ${MIN_TOKENS} tokens and ${MIN_LINES} lines`, json, found };
   if (matches.length === 0) return { text: `nicoslop: nothing in this repo repeats it (${scope})`, json, found };
   const lines = [`nicoslop: ${plural(matches.length, 'stretch', 'stretches')} of it already in this repo (${scope})`];
   appendByKind(lines, matches, 'Reuse or merge each one instead of writing it again:', ({ cluster, lines: count, yours, theirs }, index) => [
