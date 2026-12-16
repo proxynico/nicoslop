@@ -251,7 +251,8 @@ function align(scans: FileScan[], content: Content[], a: Occ, b: Occ): Match {
   const localNames = (scan: FileScan | undefined, c: Content, from: number, length: number): (string | undefined)[] =>
     Array.from({ length }, (_, k) => {
       const token = c.tokens[from + k] ?? 0;
-      return scan?.kinds[token] === LOCAL ? tokenText(scan, token) : undefined;
+      // A name spelled with escapes, such as \u0069tem, is the name it stands for.
+      return scan?.kinds[token] === LOCAL ? tokenText(scan, token).replace(/\\u(?:\{([\da-f]+)\}|([\da-f]{4}))/gi, (_, long?: string, short?: string) => String.fromCodePoint(parseInt(long ?? short ?? '', 16))) : undefined;
     });
   const aNames = localNames(scans[a.file], A, aFrom, n);
   const bNames = localNames(scans[b.file], B, bFrom, m);

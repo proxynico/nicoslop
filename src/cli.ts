@@ -12,6 +12,7 @@ import {
   editsWithin,
   type FileChange,
   githubUrl,
+  isBlob,
   isSource,
   lineHunks,
   listFiles,
@@ -171,18 +172,19 @@ function editedInPart(before: Cluster[], newPathOf: Map<string, string>, scanned
 }
 
 async function runDiff(scan: Scanner, root: string, base: string, since: string): Promise<Report> {
-  const [{ paths: listed, untracked }, { changes: edits, gone }, blobs] = await Promise.all([listFiles(root), changedPathsSince(root, since), blobsAt(root, since)]);
+  const [{ paths: listed, untracked }, edits, blobs] = await Promise.all([listFiles(root), changedPathsSince(root, since), blobsAt(root, since)]);
   const paths = [...edits, ...untracked.map((newPath): ChangedPath => ({ oldPath: null, newPath }))];
   if (!paths.some((p) => isSource(p.newPath))) return { text: `nicoslop: no code changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
   const tree = readSources(root, listed);
   const scannedPaths = new Set(tree.map((file) => file.path));
   const newPathOf = new Map(paths.flatMap((p) => (p.oldPath === null ? [] : [[p.oldPath, p.newPath] as const])));
-  // Old text comes from disk unless the change touched it, and Git reads the rest while the working tree is scanned.
-  const unchanged = new Map(tree.flatMap((file) => (gone.has(file.path) ? [] : [[file.path, file] as const])));
-  const touchesOld = [...newPathOf.values()].some((path) => scannedPaths.has(path));
-  const replaced = readBlobs(root, touchesOld ? blobs.filter(({ path }) => !unchanged.has(path)) : []);
+  // A file still as committed gives its own old text, and Git reads the rest while the working tree is scanned.
+  const oldBlobs = [...newPathOf.values()].some((path) => scannedPaths.has(path)) ? blobs : [];
+  const textAt = new Map(tree.map((file) => [file.path, file.text]));
+  const kept = new Set(oldBlobs.filter((blob) => isBlob(textAt.get(blob.path) ?? '', blob)).map((blob) => blob.path));
+  const replaced = readBlobs(root, oldBlobs.filter(({ path }) => !kept.has(path)));
   const scans = scan(tree);
-  const old = touchesOld ? [...blobs.flatMap(({ path }) => unchanged.get(path) ?? []), ...(await replaced)].sort(byPath) : [];
+  const old = [...tree.filter(({ path }) => kept.has(path)), ...(await replaced)].sort(byPath);
   const byNew = new Map(paths.map((p) => [p.newPath, p]));
   const clusters = findClusters(scans, { looseTouching: (path) => byNew.has(path) });
   const before = findClusters(scan(old), { loose: false });

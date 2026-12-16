@@ -80,6 +80,12 @@ export async function blobsAt(root: string, rev: string): Promise<Blob[]> {
   });
 }
 
+/** True when `text` is byte for byte what Git stored, which a checkout with converted line endings is not. */
+export function isBlob(text: string, { id }: Blob): boolean {
+  const bytes = Buffer.from(text);
+  return new Bun.CryptoHasher(id.length === 64 ? 'sha256' : 'sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === id;
+}
+
 export async function readBlobs(root: string, blobs: Blob[]): Promise<SourceText[]> {
   if (blobs.length === 0) return [];
   const files: SourceText[] = [];
@@ -126,23 +132,18 @@ export async function revParse(root: string, rev: string): Promise<string> {
   return (await gitText(root, ['rev-parse', rev])).trim();
 }
 
-/**
- * What tracked files in the working tree add, edit or delete since `since`, uncommitted changes included. `gone` holds
- * the old paths whose text differs now or is no longer there.
- */
-export async function changedPathsSince(root: string, since: string): Promise<{ changes: ChangedPath[]; gone: Set<string> }> {
+/** What tracked files in the working tree add or edit since `since`, uncommitted changes included. */
+export async function changedPathsSince(root: string, since: string): Promise<ChangedPath[]> {
   const changes: ChangedPath[] = [];
-  const gone = new Set<string>();
-  const fields = (await gitText(root, ['diff', '--name-status', '-z', '--find-renames', since])).split('\0').values();
+  const fields = (await gitText(root, ['diff', '--name-status', '-z', '--find-renames', '--diff-filter=AMR', since])).split('\0').values();
   for (const status of fields) {
     if (!status) break;
     const path = fields.next().value;
     const newPath = status.startsWith('R') ? fields.next().value : path;
     if (path === undefined || newPath === undefined) throw new Error('incomplete git diff path record');
-    if (status !== 'A') gone.add(path);
-    if (/^[AMR]/.test(status)) changes.push({ oldPath: status === 'A' ? null : path, newPath });
+    changes.push({ oldPath: status === 'A' ? null : path, newPath });
   }
-  return { changes, gone };
+  return changes;
 }
 
 export async function lineHunks(root: string, since: string, oldPath: string, newPath: string): Promise<Hunk[]> {

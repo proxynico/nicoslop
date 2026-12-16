@@ -1,5 +1,5 @@
 import { deserialize, serialize } from 'bun:jsc';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { version as parserVersion } from 'typescript/package.json';
@@ -64,9 +64,17 @@ export type Scanner = (files: readonly SourceText[], assumed?: ReadonlySet<strin
 const SEED = Bun.hash(['scan.ts', 'saved.ts'].map((file) => readFileSync(join(import.meta.dir, file), 'utf8')).join('') + parserVersion + Bun.version);
 const SEAL = 8;
 
+// Where the temporary folder is shared, only a folder nobody else can write to holds scans.
+const FOLDER = join(tmpdir(), 'nicoslop-scans');
+
+function isPrivate(folder: string): boolean {
+  const { uid, mode } = lstatSync(folder);
+  return uid === process.getuid?.() && (mode & 0o170077) === 0o040000;
+}
+
 function load(path: string): Map<string, Scan> {
   try {
-    if (statSync(path).uid !== process.getuid?.()) return new Map();
+    if (!isPrivate(FOLDER)) return new Map();
     const file = readFileSync(path);
     const body = file.subarray(SEAL);
     return file.readBigUInt64LE() === Bun.hash(body, SEED) ? deserialize(body) : new Map();
@@ -81,8 +89,9 @@ function save(path: string, scans: Map<string, Scan>): void {
   seal.writeBigUInt64LE(BigInt(Bun.hash(body, SEED)));
   const draft = `${path}.${process.pid}`;
   try {
-    mkdirSync(join(path, '..'), { recursive: true });
-    writeFileSync(draft, Buffer.concat([seal, body]), { mode: 0o600 });
+    mkdirSync(FOLDER, { recursive: true, mode: 0o700 });
+    if (!isPrivate(FOLDER)) return;
+    writeFileSync(draft, Buffer.concat([seal, body]));
     renameSync(draft, path);
   } catch {
     // Saving only speeds up the next run; this one already has its scans.
@@ -99,7 +108,7 @@ export function loadParser(): { scanFile: typeof scanFile } {
  * any new ones. The TypeScript parser loads only when a text has no saved scan.
  */
 export async function withScanner<T>(gitDir: string, work: (scan: Scanner) => T | Promise<T>): Promise<T> {
-  const path = join(tmpdir(), 'nicoslop', `${Bun.hash(gitDir).toString(36)}.scans`);
+  const path = join(FOLDER, Bun.hash(gitDir).toString(36));
   const saved = load(path);
   const used = new Map<string, Scan>();
   let grew = false;
