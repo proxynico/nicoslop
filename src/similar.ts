@@ -60,7 +60,7 @@ function contentOf(scans: FileScan[]): Content[] {
 function mix(h: number): number {
   h = Math.imul(h ^ (h >>> 16), 0x7feb352d);
   h = Math.imul(h ^ (h >>> 15), 0x846ca68b);
-  return (h ^ (h >>> 16)) >>> 0;
+  return h ^ (h >>> 16);
 }
 
 function bounds(content: Content[], occ: Occ): { from: number; to: number } {
@@ -74,33 +74,36 @@ function contentSize(content: Content[], occ: Occ): number {
 }
 
 /** Each unit's MinHash signature, BANDS × ROWS minimums over its shingles. */
-function signatures(content: Content[], units: Occ[]): Uint32Array {
+function signatures(content: Content[], units: Occ[]): Int32Array {
   const hashes = BANDS * ROWS;
-  const seeds = Uint32Array.from({ length: hashes }, (_, j) => mix(j + 1));
+  const seeds = Int32Array.from({ length: hashes }, (_, j) => mix(j + 1));
   const shingles = content.map(({ codes }) =>
-    Uint32Array.from({ length: Math.max(0, codes.length - SHINGLE + 1) }, (_, i) => {
+    Int32Array.from({ length: Math.max(0, codes.length - SHINGLE + 1) }, (_, i) => {
       let h = 0;
       for (let k = 0; k < SHINGLE; k++) h = mix(h ^ (codes[i + k] ?? 0));
       return h;
     }),
   );
-  const sig = new Uint32Array(units.length * hashes).fill(0xffffffff);
+  const sig = new Int32Array(units.length * hashes);
   units.forEach((unit, n) => {
-    const own = shingles[unit.file] ?? new Uint32Array();
+    const own = shingles[unit.file] ?? new Int32Array();
     const { from, to } = bounds(content, unit);
-    for (let i = from; i <= to - SHINGLE; i++) {
-      const shingle = own[i] ?? 0;
-      for (let j = 0; j < hashes; j++) {
-        const value = mix(shingle ^ (seeds[j] ?? 0));
-        if (value < (sig[n * hashes + j] ?? 0)) sig[n * hashes + j] = value;
+    // Whole 32-bit numbers with the top bit flipped compare in the same order as unsigned ones, and far faster.
+    for (let j = 0; j < hashes; j++) {
+      const seed = seeds[j] ?? 0;
+      let least = 0x7fffffff;
+      for (let i = from; i <= to - SHINGLE; i++) {
+        const value = mix((own[i] ?? 0) ^ seed) ^ 0x80000000;
+        if (value < least) least = value;
       }
+      sig[n * hashes + j] = least ^ 0x80000000;
     }
   });
   return sig;
 }
 
 /** Unit pairs that share a band. */
-function candidates(units: Occ[], sig: Uint32Array): [Occ, Occ][] {
+function candidates(units: Occ[], sig: Int32Array): [Occ, Occ][] {
   const seen = new Set<number>();
   const pairs: [Occ, Occ][] = [];
   for (let band = 0; band < BANDS; band++) {
