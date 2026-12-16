@@ -108,8 +108,8 @@ function dropCovered(clusters: Occ[][], reported: Occ[][] = []): Occ[][] {
  * Loosely similar groups outside the `exact` ones. A copy joins a group only when it spans MIN_LOOSE_LINES itself and
  * matches every copy already in it, because a chain of matches doesn't make its two ends alike.
  */
-function looseGroups(scans: FileScan[], exact: Occ[][]): Occ[][] {
-  const { pairs, isSimilar } = findSimilar(scans);
+function looseGroups(scans: FileScan[], exact: Occ[][], touching: (path: string) => boolean): Occ[][] {
+  const { pairs, isSimilar } = findSimilar(scans, touching);
   const inExact = (a: Occ, b: Occ): boolean => exact.some((group) => group.some((o) => covers(o, a)) && group.some((o) => covers(o, b)));
   const nodes: Occ[] = [];
   const nodeOf = (occ: Occ): Occ => {
@@ -153,12 +153,15 @@ function place(scan: FileScan, occ: Occ): Place {
  * Copy groups: identical and nearly identical ones biggest first, then loosely similar ones biggest first.
  * `keepCovered` keeps a group even when a bigger one already covers each of its copies by half, for a caller that
  * looks at only some lines and would otherwise lose the group that holds them. `loose: false` skips loosely similar
- * groups.
+ * groups. `looseTouching` picks the files a loosely similar group must reach; groups that reach none may be missing.
  */
-export function findClusters(scans: FileScan[], { keepCovered = false, loose = true } = {}): Cluster[] {
+export function findClusters(
+  scans: FileScan[],
+  { keepCovered = false, loose = true, looseTouching = () => true }: { keepCovered?: boolean; loose?: boolean; looseTouching?: (path: string) => boolean } = {},
+): Cluster[] {
   const runs = mergeRuns(matchingWindows(scans));
   const exact = keepCovered ? byMass(runs) : dropCovered(runs);
-  const similar = loose ? looseGroups(scans, exact) : [];
+  const similar = loose ? looseGroups(scans, exact, looseTouching) : [];
   const groups = [...exact.map((occs) => ({ occs, loose: false })), ...(keepCovered ? byMass(similar) : dropCovered(similar, exact)).map((occs) => ({ occs, loose: true }))];
   return groups.flatMap(({ occs, loose }): Cluster[] => {
     const located = occs.flatMap((occ) => {

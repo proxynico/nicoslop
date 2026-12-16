@@ -187,7 +187,7 @@ function runDiff(root: string, base: string): Report {
     changes.set(newPath, change);
     return change;
   };
-  const added = findClusters(scans).flatMap((cluster) => {
+  const added = findClusters(scans, { looseTouching: (path) => byNew.has(path) }).flatMap((cluster) => {
     const marked = cluster.places.map((place) => ({ place, isNew: mostlyAdded(changeAt(place.path), place.startLine, place.endLine) }));
     return marked.some((m) => m.isNew) ? [{ cluster, marked: [...marked.filter((m) => m.isNew), ...marked.filter((m) => !m.isNew)] }] : [];
   });

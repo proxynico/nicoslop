@@ -317,9 +317,10 @@ type Similar = { pairs: [Occ, Occ][]; isSimilar: (a: Occ, b: Occ) => boolean };
 /**
  * Stretches that share at least MIN_SUPPORT of their content in order, found the way Deslop finds them: MinHash and
  * LSH over every window pick candidate pairs, an alignment checks each one, and checked pairs that overlap join.
- * `isSimilar` runs the same check on any two stretches.
+ * `isSimilar` runs the same check on any two stretches. Pairs that no chain of similar pairs links to a file `touching`
+ * accepts are left out, since they can't join a group that reaches one.
  */
-export function findSimilar(scans: FileScan[]): Similar {
+export function findSimilar(scans: FileScan[], touching: (path: string) => boolean): Similar {
   const content = contentOf(scans);
   const units = scans.flatMap((scan, file) =>
     scan.windows.flatMap(({ norm: _norm, ...window }) => {
@@ -342,6 +343,21 @@ export function findSimilar(scans: FileScan[]): Similar {
     const { share, core } = match(a, b);
     return share >= MIN_SUPPORT && core >= MIN_CORE;
   };
-  const pairs = candidates(units, signatures(content, units)).filter(([a, b]) => match(a, b).share >= MIN_SUPPORT);
+  const reached = new Set(scans.flatMap((scan) => (touching(scan.path) ? scan.windows.map((window) => window.list) : [])));
+  const found = candidates(units, signatures(content, units));
+  const aligned = new Set<[Occ, Occ]>();
+  for (let left = found, before = -1; before !== reached.size; ) {
+    before = reached.size;
+    left = left.filter((pair) => {
+      const [a, b] = pair;
+      if (!reached.has(a.list) && !reached.has(b.list)) return true;
+      if (match(a, b).share >= MIN_SUPPORT) {
+        aligned.add(pair);
+        reached.add(a.list).add(b.list);
+      }
+      return false;
+    });
+  }
+  const pairs = found.filter((pair) => aligned.has(pair));
   return { pairs: join(content, pairs).filter(([a, b]) => isSimilar(a, b)), isSimilar };
 }
