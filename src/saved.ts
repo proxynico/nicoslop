@@ -84,6 +84,11 @@ function save(path: string, scans: Map<string, Scan>): void {
   }
 }
 
+/** The module that parses. It brings in TypeScript, so it loads on first use. */
+export function loadParser(): { scanFile: typeof scanFile } {
+  return require('./scan');
+}
+
 /**
  * Runs `work` with a scanner that reuses the scans the last run in this repository or one of its worktrees saved, then
  * saves the ones this run used. The TypeScript parser loads only when a text has no saved scan.
@@ -93,17 +98,13 @@ export async function withScanner<T>(gitDir: string, work: (scan: Scanner) => T 
   const saved = load(path);
   const used = new Map<string, Scan>();
   let grew = false;
-  const parse = (file: SourceText, assumed: ReadonlySet<string>): Scan => {
-    const parser: { scanFile: typeof scanFile } = require('./scan');
-    return parser.scanFile(file, assumed);
-  };
   const result = await work((files, assumed) =>
     files.map((file) => {
-      if (assumed) return { ...file, ...parse(file, assumed) };
+      if (assumed) return { ...file, ...loadParser().scanFile(file, assumed) };
       const key = `${file.path.slice(file.path.lastIndexOf('.'))}:${Bun.hash(file.text)}`;
       let scan = used.get(key) ?? saved.get(key);
       if (!scan) {
-        scan = parse(file, new Set());
+        scan = loadParser().scanFile(file, new Set());
         grew = true;
       }
       used.set(key, scan);

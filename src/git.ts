@@ -68,20 +68,22 @@ export function readSources(root: string, paths: string[]): SourceText[] {
   return files;
 }
 
-/** Source files as committed at `rev`. A path in `unchanged` takes its text from there instead of from Git. */
-export async function treeAt(root: string, rev: string, unchanged: ReadonlyMap<string, SourceText> = new Map()): Promise<SourceText[]> {
-  const files: SourceText[] = [];
-  const blobs: { path: string; id: string }[] = [];
-  for (const entry of (await gitText(root, ['ls-tree', '-r', '-z', rev])).split('\0')) {
+type Blob = { path: string; id: string };
+
+/** The source files committed at `rev`, by path and Git's id for their text. */
+export async function blobsAt(root: string, rev: string): Promise<Blob[]> {
+  return (await gitText(root, ['ls-tree', '-r', '-z', rev])).split('\0').flatMap((entry) => {
     const tab = entry.indexOf('\t');
     const path = entry.slice(tab + 1);
     const [, type, id] = entry.slice(0, tab).split(' ');
-    if (type !== 'blob' || !id || !isSource(path)) continue;
-    const file = unchanged.get(path);
-    if (file) files.push(file);
-    else blobs.push({ path, id });
-  }
-  const out = blobs.length > 0 ? await git(root, ['cat-file', '--batch'], blobs.map(({ id }) => id).join('\n') + '\n') : Buffer.alloc(0);
+    return type === 'blob' && id && isSource(path) ? [{ path, id }] : [];
+  });
+}
+
+export async function readBlobs(root: string, blobs: Blob[]): Promise<SourceText[]> {
+  if (blobs.length === 0) return [];
+  const files: SourceText[] = [];
+  const out = await git(root, ['cat-file', '--batch'], blobs.map(({ id }) => id).join('\n') + '\n');
   let offset = 0;
   for (const { path } of blobs) {
     const headerEnd = out.indexOf(0x0a, offset);
@@ -92,7 +94,11 @@ export async function treeAt(root: string, rev: string, unchanged: ReadonlyMap<s
     offset = headerEnd + 1 + size + 1;
     if (isScannable(text)) files.push({ path, text });
   }
-  return files.sort((a, b) => (a.path < b.path ? -1 : 1));
+  return files;
+}
+
+export function byPath(a: SourceText, b: SourceText): number {
+  return a.path < b.path ? -1 : 1;
 }
 
 /** The remote's default branch, or the first common default-branch name that exists, since a clone can lack `origin/HEAD`. */

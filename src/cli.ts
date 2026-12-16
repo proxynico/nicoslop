@@ -4,6 +4,8 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { type Cluster, findClusters, isLoose, kindName, MIN_LINES, MIN_LOOSE_LINES, type Place } from './clusters';
 import {
+  blobsAt,
+  byPath,
   type ChangedPath,
   changedPathsSince,
   defaultBase,
@@ -16,14 +18,14 @@ import {
   mergeBase,
   mostlyAdded,
   newLineOf,
+  readBlobs,
   readSources,
   repoAt,
   revParse,
   type SourceText,
-  treeAt,
 } from './git';
 import { renderPage, type RepoReport } from './page';
-import { type Assume, type FileScan, lineOf, type Scanner, scanWithDrafts, withScanner } from './saved';
+import { type Assume, type FileScan, lineOf, loadParser, type Scanner, scanWithDrafts, withScanner } from './saved';
 
 const USAGE = `nicoslop finds copied code in a git repository's TypeScript and JavaScript.
 
@@ -166,15 +168,18 @@ function editedInPart(before: Cluster[], newPathOf: Map<string, string>, scanned
 }
 
 async function runDiff(scan: Scanner, root: string, base: string, since: string): Promise<Report> {
-  const [{ paths: listed, untracked }, { changes: edits, gone }] = await Promise.all([listFiles(root), changedPathsSince(root, since)]);
+  const [{ paths: listed, untracked }, { changes: edits, gone }, blobs] = await Promise.all([listFiles(root), changedPathsSince(root, since), blobsAt(root, since)]);
   const paths = [...edits, ...untracked.map((newPath): ChangedPath => ({ oldPath: null, newPath }))];
   if (!paths.some((p) => isSource(p.newPath))) return { text: `nicoslop: no code changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
   const tree = readSources(root, listed);
   const scannedPaths = new Set(tree.map((file) => file.path));
   const newPathOf = new Map(paths.flatMap((p) => (p.oldPath === null ? [] : [[p.oldPath, p.newPath] as const])));
+  // Old text comes from disk unless the change touched it, and Git reads the rest while the working tree is scanned.
   const unchanged = new Map(tree.flatMap((file) => (gone.has(file.path) ? [] : [[file.path, file] as const])));
-  const old = [...newPathOf.values()].some((path) => scannedPaths.has(path)) ? await treeAt(root, since, unchanged) : [];
+  const touchesOld = [...newPathOf.values()].some((path) => scannedPaths.has(path));
+  const replaced = readBlobs(root, touchesOld ? blobs.filter(({ path }) => !unchanged.has(path)) : []);
   const scans = scan(tree);
+  const old = touchesOld ? [...blobs.flatMap(({ path }) => unchanged.get(path) ?? []), ...(await replaced)].sort(byPath) : [];
   const byNew = new Map(paths.map((p) => [p.newPath, p]));
   const clusters = findClusters(scans, { looseTouching: (path) => byNew.has(path) });
   const before = findClusters(scan(old), { loose: false });
@@ -385,7 +390,7 @@ async function runPage(dirs: string[], out: string | undefined): Promise<string>
     const { root, gitDir } = await repoAt(resolve(dir));
     const branch = await defaultBase(root);
     const rev = await revParse(root, branch);
-    const files = await treeAt(root, rev);
+    const files = (await readBlobs(root, await blobsAt(root, rev))).sort(byPath);
     const url = await githubUrl(root);
     repos.push({
       name: url ? (url.split('/').pop() ?? basename(root)) : basename(root),
@@ -437,7 +442,10 @@ async function main(): Promise<void> {
       return;
     case 'diff': {
       const base = command.base ?? (await defaultBase(cwd));
-      const [{ root, gitDir }, since] = await Promise.all([repoAt(cwd), mergeBase(cwd, base)]);
+      const lookups = Promise.all([repoAt(cwd), mergeBase(cwd, base)]);
+      // Nearly every check follows an edit, so the parser loads while Git answers.
+      loadParser();
+      const [{ root, gitDir }, since] = await lookups;
       print(await withScanner(gitDir, (scan) => runDiff(scan, root, base, since)), command.json);
       return;
     }
