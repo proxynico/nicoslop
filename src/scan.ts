@@ -1,6 +1,7 @@
-import ts from 'typescript';
+import type TS from 'typescript';
 import type { SourceText } from './git';
 import { CONTENT, LOCAL, type Scan, SYNTAX, type Window } from './saved';
+import { ts } from './parser';
 
 const MIN_TOKENS = 60;
 
@@ -8,7 +9,7 @@ const MIN_TOKENS = 60;
 type Token = { start: number; end: number; exact: string; norm: Norm; isCode: boolean; isContent: boolean };
 type Norm = { kind: 'fixed'; text: string } | { kind: 'local'; name: string };
 
-const LITERALS = new Map<ts.SyntaxKind, string>([
+const LITERALS = new Map<TS.SyntaxKind, string>([
   [ts.SyntaxKind.StringLiteral, '$str'],
   [ts.SyntaxKind.NoSubstitutionTemplateLiteral, '$str'],
   [ts.SyntaxKind.TemplateHead, '$str'],
@@ -20,18 +21,18 @@ const LITERALS = new Map<ts.SyntaxKind, string>([
 ]);
 
 /** On-screen text and JSX attribute strings are content, so two screens that differ only there are not copies. */
-function isJsxContent(node: ts.Node): boolean {
+function isJsxContent(node: TS.Node): boolean {
   return ts.isJsxText(node) || (ts.isStringLiteral(node) && ts.isJsxAttribute(node.parent));
 }
 
-function scriptKind(path: string): ts.ScriptKind {
+function scriptKind(path: string): TS.ScriptKind {
   if (path.endsWith('.tsx')) return ts.ScriptKind.TSX;
   if (path.endsWith('.ts') || path.endsWith('.mts') || path.endsWith('.cts')) return ts.ScriptKind.TS;
   if (path.endsWith('.jsx')) return ts.ScriptKind.JSX;
   return ts.ScriptKind.JS;
 }
 
-function bindingNames(name: ts.BindingName, into: string[]): void {
+function bindingNames(name: TS.BindingName, into: string[]): void {
   if (ts.isIdentifier(name)) {
     into.push(name.text);
     return;
@@ -41,7 +42,7 @@ function bindingNames(name: ts.BindingName, into: string[]): void {
   }
 }
 
-function isTopLevel(node: ts.Node): boolean {
+function isTopLevel(node: TS.Node): boolean {
   let parent = node.parent;
   while (parent && (ts.isVariableDeclarationList(parent) || ts.isVariableStatement(parent))) parent = parent.parent;
   return parent !== undefined && ts.isSourceFile(parent);
@@ -51,10 +52,10 @@ function isTopLevel(node: ts.Node): boolean {
  * Names declared inside functions and blocks, which a copy can rename without changing behavior, plus `assumed`
  * names the file uses without declaring them at its top level.
  */
-function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): { locals: Set<string>; topLevel: Set<string> } {
+function declaredNames(sf: TS.SourceFile, assumed: ReadonlySet<string>): { locals: Set<string>; topLevel: Set<string> } {
   const topLevel = new Set<string>();
   const declared: string[] = [];
-  const visit = (node: ts.Node): void => {
+  const visit = (node: TS.Node): void => {
     const names: string[] = [];
     if (ts.isParameter(node) || ts.isVariableDeclaration(node)) bindingNames(node.name, names);
     else if (ts.isTypeParameterDeclaration(node)) names.push(node.name.text);
@@ -83,7 +84,7 @@ function declaredNames(sf: ts.SourceFile, assumed: ReadonlySet<string>): { local
 }
 
 /** True when the identifier names a property, key, tag, or type, which stays fixed across a nearly identical copy. */
-function isFixedName(id: ts.Identifier): boolean {
+function isFixedName(id: TS.Identifier): boolean {
   const parent = id.parent;
   if (ts.isPropertyAccessExpression(parent)) return parent.name === id;
   if (ts.isQualifiedName(parent)) return true;
@@ -119,7 +120,7 @@ const DATA_KEYWORDS = new Set([ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKey
  * Names, keywords and the parts of a function, operation or condition. A stretch with none of them is plain data,
  * such as a table of strings or of records whose keys repeat.
  */
-function isCode(node: ts.Node): boolean {
+function isCode(node: TS.Node): boolean {
   const parent = node.parent;
   if (ts.isPropertyAssignment(parent) && parent.name === node) return false;
   if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return true;
@@ -127,9 +128,9 @@ function isCode(node: ts.Node): boolean {
   return node.kind >= ts.SyntaxKind.FirstKeyword && node.kind <= ts.SyntaxKind.LastKeyword && !DATA_KEYWORDS.has(node.kind);
 }
 
-function collectTokens(sf: ts.SourceFile, locals: ReadonlySet<string>): Token[] {
+function collectTokens(sf: TS.SourceFile, locals: ReadonlySet<string>): Token[] {
   const tokens: Token[] = [];
-  const visit = (node: ts.Node): void => {
+  const visit = (node: TS.Node): void => {
     if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
     if (node.kind === ts.SyntaxKind.EndOfFileToken) return;
     if (ts.isJsxText(node) && node.containsOnlyTriviaWhiteSpaces) return;
@@ -153,11 +154,11 @@ function collectTokens(sf: ts.SourceFile, locals: ReadonlySet<string>): Token[] 
   return tokens;
 }
 
-function isBreak(node: ts.Node): boolean {
+function isBreak(node: TS.Node): boolean {
   return ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined);
 }
 
-function listsOf(node: ts.Node): readonly ts.Node[] | undefined {
+function listsOf(node: TS.Node): readonly TS.Node[] | undefined {
   if (ts.isSourceFile(node) || ts.isBlock(node) || ts.isModuleBlock(node) || ts.isCaseClause(node) || ts.isDefaultClause(node)) return node.statements;
   if (ts.isClassLike(node) || ts.isInterfaceDeclaration(node) || ts.isTypeLiteralNode(node)) return node.members;
   if (ts.isEnumDeclaration(node)) return node.members;
@@ -208,7 +209,7 @@ export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string
   const codeBefore = [0];
   for (const token of tokens) codeBefore.push((codeBefore.at(-1) ?? 0) + (token.isCode ? 1 : 0));
 
-  const addSegment = (items: ts.Node[]): void => {
+  const addSegment = (items: TS.Node[]): void => {
     if (items.length === 0) return;
     const list = lists++;
     const starts = items.map((item) => firstTokenAtOrAfter(tokens, item.getStart(sf)));
@@ -225,10 +226,10 @@ export function scanFile({ path, text }: SourceText, assumed: ReadonlySet<string
     }
   };
 
-  const visit = (node: ts.Node): void => {
+  const visit = (node: TS.Node): void => {
     const items = listsOf(node);
     if (items) {
-      let segment: ts.Node[] = [];
+      let segment: TS.Node[] = [];
       for (const item of items) {
         if (isBreak(item)) {
           addSegment(segment);
