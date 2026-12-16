@@ -441,11 +441,11 @@ async function main(): Promise<void> {
       console.log(await runPage(command.repos, command.out));
       return;
     case 'diff': {
-      const base = command.base ?? (await defaultBase(cwd));
-      const lookups = Promise.all([repoAt(cwd), mergeBase(cwd, base)]);
+      const chosen = Promise.resolve(command.base ?? defaultBase(cwd));
+      const lookups = Promise.all([repoAt(cwd), chosen, chosen.then((base) => mergeBase(cwd, base))]);
       // Nearly every check follows an edit, so the parser loads while Git answers.
       loadParser();
-      const [{ root, gitDir }, since] = await lookups;
+      const [{ root, gitDir }, base, since] = await lookups;
       print(await withScanner(gitDir, (scan) => runDiff(scan, root, base, since)), command.json);
       return;
     }
