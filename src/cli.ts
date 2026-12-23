@@ -151,9 +151,9 @@ const GIT_AT_ONCE = 8;
 async function runDiff(scan: Scanner, root: string, base: string, since: string): Promise<Report> {
   const [{ paths: listed, untracked }, edits, blobs] = await Promise.all([listFiles(root), changedPathsSince(root, since), blobsAt(root, since)]);
   const paths = [...edits, ...untracked.map((newPath): ChangedPath => ({ oldPath: null, newPath }))];
-  if (!paths.some((p) => isSource(p.newPath))) return { text: `nicoslop: no code changes against ${base}`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
-  const tree = readSources(root, listed);
+  const tree = paths.some((p) => isSource(p.newPath)) ? readSources(root, listed) : [];
   const textAt = new Map(tree.map((file) => [file.path, file.text]));
+  if (!paths.some((p) => textAt.has(p.newPath))) return { text: `nicoslop: nothing checked, no TypeScript or JavaScript to compare against ${base} (tests, declarations and generated files are skipped)`, json: { base, files: 0, added: [], partial: [], loose: [] }, found: false };
   const newPathOf = new Map<string, string>();
   for (const { oldPath, newPath } of paths) {
     if (oldPath !== null && textAt.has(newPath)) newPathOf.set(oldPath, newPath);
