@@ -1,0 +1,5 @@
+Package {
+    name: "nicoslop"
+    entry: "nicoslop.main"
+    ffi: Ffi { symbols: ["chdir"] }
+}

@@ -29,5 +29,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: bun install --frozen-lockfile
+      - name: Install Blood
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.20/blood-0.0.20-linux-x86_64.tar.gz -o blood.tgz
+          echo "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7  blood.tgz" | sha256sum -c -
+          mkdir sdk
+          tar -xzf blood.tgz -C sdk
+          echo "$RUNNER_TEMP/sdk" >> "$GITHUB_PATH"
       - run: bun run check

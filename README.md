@@ -9,7 +9,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="#install"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="Platform: macOS and Linux"></a>
-  <a href="https://bun.sh"><img src="https://img.shields.io/badge/runs%20on-Bun-lightgrey" alt="Runs on Bun"></a>
+  <a href="https://blood-lang.org"><img src="https://img.shields.io/badge/written%20in-Blood-red" alt="Written in Blood"></a>
 </p>
 
 
@@ -28,7 +28,7 @@ nicoslop: 4 copy groups in 27 files (0 identical, 1 nearly identical, 3 loosely 
 
 ## Install
 
-Install [Bun](https://bun.sh) and Git, then link the command from a local clone.
+The native executable needs Git. To build it from source, install [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.20) and Clang (Xcode Command Line Tools on Apple Silicon, Clang 16 or newer on Linux). The release build has been tested with Blood 0.0.20. With [Bun](https://bun.sh) you can build and link it in one checkout.
 
 ```sh
 git clone https://github.com/proxynico/nicoslop.git
@@ -37,7 +37,9 @@ bun install
 bun link
 ```
 
-For a checkout you do not trust, start in a trusted directory and put `-C <checkout>` first. Bun loads configuration from its starting directory.
+If you linked an older version, run `bun link` again after rebuilding so the command points to the new executable. Without Bun, run `blood build --release -o dist/nicoslop` and put the resulting executable on your PATH.
+
+Use `-C <checkout>` first to inspect another directory. A source link that leads outside the checkout stops the scan.
 
 ## Use it
 
@@ -62,7 +64,7 @@ Scripts can add `--json` to the change check, `like` or `repo`. The change check
 
 ## Changing nicoslop
 
-Contributors change the scanner and its output in [src/](src/). Authors and reviewers read the terminal output. Scripts read JSON. The command writes the HTML report for people inspecting copies. Change the [command](src/cli.ts) for terminal or JSON output and the [renderer](src/page.ts) for the HTML page.
+Contributors change the scanner and its output in [src/](src/). Authors and reviewers read the terminal output. Scripts read JSON. The command writes the HTML report for people inspecting copies. Change the [command](src/cli.blood) for terminal or JSON output and the [renderer](src/page.blood) for the HTML page.
 
 Maintainers write this README for people installing the tool. [AGENTS.md](AGENTS.md) guides agents acting on findings and points contributors to the checks for a change. The automated review section comes from [nicoreview](https://github.com/proxynico/nicoreview/tree/main/rules).
 

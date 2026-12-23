@@ -1,0 +1,237 @@
+namespace nicoslop
+
+struct LikeTarget { file: str, first: u64 = 1, last: u64 = std.u64.MAX, ranged: bool = false }
+
+fn like_number(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    .Some(std.num.parse_u64(s) ?? std.u64.MAX)
+}
+
+fn parse_target(target: str) -> LikeTarget needs { std.sys.Fs } fails { Problem } {
+    let whole = LikeTarget { file: target.clone() }
+    let colon = target.rfind(":") ?? 0
+    if colon == 0 { return whole }
+    // An existing file may itself have a name ending in a line range.
+    let is_file = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))?.kind == .File }
+        catch { std.sys.IoError { .. } => false }
+    if is_file { return whole }
+    let parts = target[colon + 1..target.len()].clone().split("-")
+    if parts.len() > 2 { return whole }
+    let .Some(first) = like_number(parts[0]) else { return whole }
+    let .Some(last) = like_number(parts[parts.len() - 1]) else { return whole }
+    if first < 1 || last < first {
+        fail Problem { message: "$target has no lines: give <from>-<to> with <from> at most <to>" }
+    }
+    LikeTarget { file: target[0..colon].clone(), first, last, ranged: true }
+}
+
+fn read_draft(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let data = std.bytes.Bytes.new()
+    try {
+        if file == "-" {
+            while std.sys.Stdio.read_in(mut data)? > 0 {}
+        } else {
+            std.sys.Fs.read_into(file, mut data)?
+        }
+    } catch { std.sys.IoError { kind, .. } => fail Problem { message: "$file: ${kind.message()}" } }
+    std.bytes.Bytes.into_str_lossy(move data)
+}
+
+fn count_names(mut counts: Map<str, u64>, names: Vec<str>) {
+    for name in names {
+        let n = counts.get(name) ?? 0
+        counts.insert(name.clone(), n + 1)
+    }
+}
+
+struct DraftWrap { how: str, before: str, after: str }
+
+fn add_drafts(mut scans: Vec<Scan>, name: str, text: str) {
+    // Undeclared names can be local in a fragment copied out of a function.
+    let locals: Map<str, u64> = Map.new()
+    let top: Map<str, u64> = Map.new()
+    for scan in scans {
+        count_names(mut locals, scan.locals)
+        count_names(mut top, scan.top)
+    }
+    let likely: Set<str> = Set.new()
+    let all: Set<str> = Set.new()
+    for key in locals.keys_view() {
+        all.insert(key.clone())
+        if (locals.get(key) ?? 0) > (top.get(key) ?? 0) { likely.insert(key.clone()) }
+    }
+    let choices = ["none", "likely", "all"]
+    let assumptions: Vec<Set<str>> = [Set.new(), move likely, move all]
+    let wraps = [
+        DraftWrap { how: "as written", before: "", after: "" },
+        DraftWrap { how: "in a function", before: r"function nicoslop$draft() {", after: "\n}" },
+        DraftWrap { how: "in an object", before: r"const nicoslop$draft = {", after: "\n};" },
+    ]
+    for wrap in wraps {
+        let start = wrap.before.len()
+        let end = start + text.len()
+        for i in 0..choices.len() {
+            let path = "(draft ${wrap.how}, ${choices[i]} local)/$name"
+            let source = Source { path, text: "${wrap.before}$text${wrap.after}" }
+            let draft = scan_file(move source, assumptions[i])
+            // The wrapper can help the parser but must never count towards a match.
+            let tokens: view Vec<Token> = draft.tokens
+            draft.windows.retain { w => tokens[w.start].start >= start && tokens[w.end - 1].end <= end }
+            scans.push(move draft)
+        }
+    }
+}
+
+struct LikeMatch { kind: str, lines: u64, yours: Vec<Place>, theirs: Vec<Place> }
+
+// Only tokens touching the requested lines count. A nearby comment isn't code.
+fn like_touches(scan: Scan, p: Place, target: LikeTarget) -> bool {
+    if p.last < target.first || p.first > target.last { return false }
+    if p.first >= target.first || p.last <= target.last { return true }
+    for i in p.start..p.end {
+        let t = scan.tokens[i]
+        if line_of(scan, t.start) > target.last { return false }
+        if line_of(scan, t.end - 1) >= target.first { return true }
+    }
+    false
+}
+
+fn like_checkable(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> bool {
+    let end = if mine < files { mine + 1 } else { scans.len() }
+    for i in mine..end {
+        let s: view Scan = scans[i]
+        for w in s.windows {
+            let first = line_of(s, s.tokens[w.start].start)
+            let last = line_of(s, s.tokens[w.end - 1].end - 1)
+            if first >= target.first && last <= target.last && last - first + 1 >= MIN_LINES { return true }
+        }
+    }
+    false
+}
+
+// The draft readings can find the same match or pieces of it. Compare the
+// draft by lines, but the repository by exact token ranges within each file.
+fn like_covered(prior: LikeMatch, yours: Vec<Place>, theirs: Vec<Place>) -> bool {
+    for p in yours {
+        if !(prior.yours.any { q => q.first <= p.first && p.last <= q.last }) { return false }
+    }
+    for p in theirs {
+        if !(prior.theirs.any { q => p.file == q.file && q.start <= p.start && p.end <= q.end }) { return false }
+    }
+    true
+}
+
+fn like_matches(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> Vec<LikeMatch> {
+    let matches: Vec<LikeMatch> = []
+    for group in clusters(scans, .Draft, Set.new()) {
+        let yours: Vec<Place> = []
+        let theirs: Vec<Place> = []
+        for p in group.places {
+            if (p.file == mine || p.file >= files) && like_touches(scans[p.file], p, target) {
+                yours.push(p)
+            } else if p.file < files {
+                theirs.push(p)
+            }
+        }
+        if yours.is_empty() { continue }
+        // A query can span every occurrence in the file. Keep the earliest as ours.
+        if mine < files && theirs.is_empty() {
+            yours.sort_by_key { p => p.first }
+            theirs = yours.slice(1, yours.len())
+            yours = [yours[0]]
+        }
+        if theirs.is_empty() { continue }
+        let unique: Vec<Place> = []
+        let lines = 0u64
+        for p in yours {
+            let n = p.last - p.first + 1
+            if group.kind == "loosely_similar" && n < MIN_LOOSE_LINES { continue }
+            if unique.any({ q => q.first == p.first && q.last == p.last }) { continue }
+            unique.push(p)
+            lines = std.num.max(lines, n)
+        }
+        if unique.is_empty() { continue }
+        for p in theirs { lines = std.num.max(lines, p.last - p.first + 1) }
+        if lines < MIN_LINES || (matches.any { m => like_covered(m, unique, theirs) }) { continue }
+        matches.push(LikeMatch { kind: group.kind.clone(), lines, yours: move unique, theirs: move theirs })
+    }
+    matches
+}
+
+fn like_report(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> Report {
+    let matches = like_matches(scans, files, mine, target)
+    let too_small = matches.is_empty() && !like_checkable(scans, files, mine, target)
+    let scope = plural(files, "file", "files")
+    let text = if too_small {
+        "nicoslop: too small to compare ($scope); it matches stretches of at least $MIN_TOKENS tokens and $MIN_LINES lines"
+    } else if matches.is_empty() {
+        "nicoslop: nothing in this repo repeats it ($scope)"
+    } else {
+        let count = plural(matches.len(), "stretch", "stretches")
+        "nicoslop: $count of it already in this repo ($scope)"
+    }
+    let query = if target.ranged {
+        span_json(target.file, target.first, target.last)
+    } else {
+        "{\"path\":${quote(target.file)},\"startLine\":null,\"endLine\":null}"
+    }
+    let json = "{\"query\":$query,\"files\":$files,\"tooSmall\":$too_small,\"matches\":["
+    let found = false
+    let number = 0u64
+    let in_loose = false
+    for m in matches {
+        let loose = m.kind == "loosely_similar"
+        if number > 0 { json.push(",") }
+        if number == 0 || loose != in_loose {
+            let heading = if loose { LOOSE_HEADING } else { "Reuse or merge each one instead of writing it again:" }
+            text.push("\n\n$heading")
+            number = 0
+            in_loose = loose
+        }
+        let yours = m.yours.map { p => span_json(target.file, p.first, p.last) }
+        let has = m.theirs.map { p => span_json(scans[p.file].path, p.first, p.last) }
+        json.push("{\"kind\":${quote(m.kind)},\"lines\":${m.lines},\"yours\":[${std.text.join(yours, ",")}],\"has\":[${std.text.join(has, ",")}]}")
+        if !loose { found = true }
+        number += 1
+        let count = plural(m.theirs.len(), "place", "places")
+        text.push("\n\n$number. ${kind_name(m.kind)} copy, ${m.lines} lines, $count already")
+        for p in m.yours { text.push("\n   yours  ${location(target.file, p.first, p.last)}") }
+        for p in m.theirs { text.push("\n   has    ${location(scans[p.file].path, p.first, p.last)}") }
+    }
+    json.push("]}")
+    Report { text, json, found }
+}
+
+fn run_like(root: str, target: str) -> Report needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    let query = parse_target(target)?
+    let sources = tree(root)?
+    let files = sources.len()
+    let mine = files
+    if query.file != "-" {
+        let rel = try {
+            std.path.relative(std.path.resolve(root)?, std.path.resolve(query.file)?)
+        } catch { std.sys.IoError { kind, path } => fail Problem { message: "$path: ${kind.message()}" } }
+        for i in 0..files {
+            if sources[i].path == rel {
+                mine = i
+                query.file = rel
+                break
+            }
+        }
+    }
+    let scans = scan_sources(move sources)
+    if mine == files {
+        let text = read_draft(query.file)?
+        let name = if query.file == "-" {
+            query.file = "(stdin)"
+            "stdin.tsx"
+        } else {
+            std.path.file_name(query.file) ?? query.file.clone()
+        }
+        add_drafts(mut scans, name, text)
+    }
+    like_report(scans, files, mine, query)
+}

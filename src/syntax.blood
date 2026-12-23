@@ -1,0 +1,120 @@
+namespace nicoslop
+@derive(Copy)
+struct Lex { start: u64, end: u64, tag: u8, newline: bool }
+const IDENT: u8 = 1
+const NUMBER: u8 = 2
+const STRING: u8 = 3
+const REGEX: u8 = 4
+const JSX_TEXT: u8 = 5
+const JSX_ATTR: u8 = 6
+const JSX_TAG: u8 = 7
+const PUNCT: u8 = 8
+const TEMPLATE: u8 = 9
+struct Norm { fixed: str, local: bool, code: bool }
+
+fn raw_at(text: str, lexemes: Vec<Lex>, i: u64) -> view str {
+    if i >= lexemes.len() { return "" }
+    let t = lexemes[i]
+    text[t.start..t.end]
+}
+
+// Angles in type arguments and parameters hide commas just like parentheses.
+// Keep comparisons separate, including the common pair x < n && y > m.
+fn type_angle(text: str, tokens: Vec<Lex>, first: u64, last: u64, jumps: Vec<u64>) -> bool {
+    if last <= first + 1 || tokens[first + 1].tag == JSX_TAG { return false }
+    // A plausible closing > is insufficient. Check only the outer level of
+    // the candidate list, jumping nested function types, tuples and objects.
+    let i = first + 1
+    let conditional = 0u64
+    while i < last {
+        let part: view str = raw_at(text, tokens, i)
+        // Only type punctuation is allowed at this depth. Operators
+        // inside an already paired tuple, object or function are skipped.
+        if tokens[i].tag == PUNCT && !(part is "," | "." | "?" | ":" | "=" | "=>" | "|" | "&" | "(" | "[" | "{" | "<" | "-") { return false }
+        if part == "-" && (tokens[i + 1].tag != NUMBER || !(raw_at(text, tokens, i - 1) is "<" | "," | "|" | "&" | "?" | ":" | "=" | "extends")) { return false }
+        if part == "?" { conditional += 1 }
+        if part == ":" {
+            if conditional == 0 { return false }
+            conditional -= 1
+        }
+        if part == "(" && tokens[i - 1].tag == IDENT &&
+            !(raw_at(text, tokens, i - 1) is "import" | "new" | "keyof" | "readonly" | "extends" | "typeof") {
+            return false
+        }
+        i = std.num.max(i, jumps[i]) + 1
+    }
+    let after: view str = raw_at(text, tokens, last + 1)
+    if first == 0 { return true }
+    let prev: view str = raw_at(text, tokens, first - 1)
+    if prev is "=" | "(" | ":" | "," | "return" | "=>" { return true }
+    if tokens[first - 1].tag != IDENT && tokens[first - 1].tag != JSX_TAG && !(prev is "." | "?." | ">" | ")") { return false }
+    if after is "(" | "{" | "[" | "=>" | "extends" | "implements" { return true }
+    // A value or unary operator on the right belongs to a comparison.
+    // Never turn the intervening arguments or properties into a type list.
+    if last + 1 < tokens.len() && (tokens[last + 1].tag is NUMBER | STRING | REGEX || after is "+" | "-" | "!" | "~") { return false }
+    if tokens[first - 1].end != tokens[first].start && !(after is ">" | ")" | "]" | ";" | "=" | "," | ":" | "|") { return false }
+    last + 1 == tokens.len() || tokens[last + 1].tag != IDENT || tokens[last + 1].newline
+}
+
+fn conditional_type(text: str, tokens: Vec<Lex>, first: u64, last: u64) -> bool {
+    for i in first..last {
+        if raw_at(text, tokens, i) == "extends" { return true }
+    }
+    false
+}
+
+// A new identifier following a complete value starts another statement.
+// Use the same boundary before splitting >> and before pairing < with >.
+fn ends_value(text: str, tokens: Vec<Lex>, i: u64) -> bool {
+    tokens[i].tag != PUNCT || raw_at(text, tokens, i) is ")" | "]" | "}" | "++" | "--" | "!"
+}
+
+fn angle_boundary(text: str, tokens: Vec<Lex>, i: u64, word: str) -> bool {
+    if i == 0 || !ends_value(text, tokens, i - 1) { return false }
+    let prev: view str = raw_at(text, tokens, i - 1)
+    if prev == "abstract" && word == "new" { return false }
+    !(word is "extends" | "in" | "as" | "is") && !(prev is "extends" | "keyof" | "readonly" | "typeof" | "infer")
+}
+
+fn jumps_of(text: str, lexemes: Vec<Lex>, language: Language) -> Vec<u64> {
+    let jumps: Vec<u64> = Vec.with_capacity(lexemes.len())
+    let stack: Vec<u64> = []
+    let angles: Vec<u64> = []
+    for i in 0..lexemes.len() {
+        jumps.push(i)
+        let part: view str = raw_at(text, lexemes, i)
+        if !angles.is_empty() && lexemes[i].newline && lexemes[i].tag == IDENT && angle_boundary(text, lexemes, i, part) {
+            // Consecutive expressions on different lines cannot form one type argument.
+            let floor = if stack.is_empty() { 0u64 } else { stack[stack.len() - 1] + 1 }
+            while !angles.is_empty() && angles[angles.len() - 1] >= floor { let _ = angles.try_pop() }
+        }
+        if lexemes[i].tag == TEMPLATE {
+            if part.starts_with("`") && part.ends_with("{") { stack.push(i) }
+            if !part.starts_with("}") || !part.ends_with("`") { continue }
+        } else if lexemes[i].tag == PUNCT {
+            let floor = if stack.is_empty() { 0u64 } else { stack[stack.len() - 1] + 1 }
+            if part == "<" && !(language is .JavaScript) { angles.push(i) }
+            if part == ">" && !angles.is_empty() && angles[angles.len() - 1] >= floor {
+                let first = angles.pop() ?? i
+                if type_angle(text, lexemes, first, i, jumps) {
+                    jumps[first] = i
+                    jumps[i] = first
+                }
+            }
+            if part is ";" | "&&" | "||" || (part == "?" && !angles.is_empty() && !conditional_type(text, lexemes, angles[angles.len() - 1], i)) {
+                while !angles.is_empty() && angles[angles.len() - 1] >= floor { let _ = angles.try_pop() }
+            }
+            if part is "(" | "[" | "{" { stack.push(i) }
+            if !(part is ")" | "]" | "}") { continue }
+        } else { continue }
+        if stack.try_pop() is .Some(open) {
+            while !angles.is_empty() && angles[angles.len() - 1] > open { let _ = angles.try_pop() }
+            let p: view str = raw_at(text, lexemes, open)
+            if (p == "(" && part == ")") || (p == "[" && part == "]") || (p == "{" && part == "}") || (lexemes[open].tag == TEMPLATE && lexemes[i].tag == TEMPLATE) {
+                jumps[i] = open
+                jumps[open] = i
+            }
+        }
+    }
+    jumps
+}

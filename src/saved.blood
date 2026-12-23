@@ -1,0 +1,78 @@
+namespace nicoslop
+
+fn tokens_on_lines(s: Scan, first: u64, count: u64) -> (u64, u64) {
+    if count == 0 || first == 0 { return (0, 0) }
+    let from = s.lines.get(first - 1) ?? s.text.len()
+    let to = s.lines.get(first - 1 + count) ?? s.text.len()
+    let a = 0u64
+    while a < s.tokens.len() && s.tokens[a].end <= from { a += 1 }
+    let b = a
+    while b < s.tokens.len() && s.tokens[b].start < to { b += 1 }
+    (a, b)
+}
+
+fn scan_sources(move files: Vec<Source>) -> Vec<Scan> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let scans = Vec.with_capacity<Scan>(files.len())
+    let assumed = Set.new<str>()
+    let dir = private_cache()
+    for file in move files {
+        if dir.is_empty() {
+            scans.push(scan_file(move file, assumed))
+            continue
+        }
+        // Keep up to four revisions of each path. A collision only evicts a scan.
+        let name = std.hash.xxh64(file.path, 0)
+        let key = std.hash.xxh64(file.text, name)
+        let path = "$dir/$name-${key % 4}"
+        if load_scan(path, key) is .Some(scan) {
+            scan.path = move file.path
+            scan.text = move file.text
+            scans.push(move scan)
+        } else {
+            let scan = scan_file(move file, assumed)
+            save_scan(path, key, mut scan)
+            scans.push(move scan)
+        }
+    }
+    move scans
+}
+
+fn private_cache() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(uid) = std.os.current_euid() else { return "" }
+    let dir = std.path.join(std.sys.temp_dir(), "nicoslop-$uid")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        std.sys.IoError { kind, .. } => { if !(kind is .Exists) { return "" } }
+    }
+    let .Ok(st) = try std.os.lstat_bytes(dir) else { return "" }
+    if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o170077) != 0o040000 { return "" }
+    move dir
+}
+
+// Bump when parsing or the saved format changes.
+const SCAN_VERSION: u64 = 13
+
+fn load_scan(path: str, key: u64) -> Option<Scan> needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read(path) else { return .None }
+    if data.len() < 8 { return .None }
+    let bytes = data[8..data.len()]
+    if std.bytes.load_u64_le(data, 0) != std.hash.xxh64(bytes, key ^ SCAN_VERSION) { return .None }
+    let .Ok(r) = try bind.reader(bytes) else { return .None }
+    let parsed: Scan = bind.Pack.unpack(bytes, mut r) catch { std.Malformed { .. } => return .None }
+    if (try bind.finished(bytes, r)) is .Err { return .None }
+    .Some(move parsed)
+}
+
+fn save_scan(path: str, key: u64, mut scan: Scan) needs { std.sys.Fs } {
+    let data = std.buf.new<u8>()
+    // Keep the source text and path out of the on-disk record.
+    let path_field = std.mem.take(mut scan.path)
+    let text = std.mem.take(mut scan.text)
+    scan.pack(mut data)
+    scan.path = move path_field
+    scan.text = move text
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(std.hash.xxh64(data.view_of(), key ^ SCAN_VERSION))
+    bytes.push_bytes(data.view_of())
+    // Cache I/O is optional. A read-only filesystem still gets a complete analysis.
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return }
+}

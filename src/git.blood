@@ -1,0 +1,288 @@
+namespace nicoslop
+
+// Keep Git's NUL separators and blob lengths intact until each file is decoded.
+fn git_bytes(root: str, args: Vec<str>, input: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let .Some(git) = std.sys.which("git", .BinaryOnly) else { fail Problem { message: "git not found in PATH" } }
+    let cmd = std.sys.command(git)
+    cmd.args = ["-C", root.clone(), "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "--no-pager"]
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.bytes.Bytes.new()
+    let result = try {
+        if !input.is_empty() { std.sys.Process.ignore_sigpipe() }
+        let child = std.sys.spawn_stdin(cmd)?
+        try {
+            // PipeChild drains both output streams during writes, including large cat-file batches.
+            child.write_all(input)?
+            child.close_stdin()
+            while child.read_some(mut out)? > 0 {}
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.PipeChild.abort(move child)
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        std.sys.PipeChild.close(move child)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "git ${std.text.join(args, " ")} failed: $kind" }
+    }
+    if !(result.status is .Code(0)) {
+        fail Problem { message: "git ${std.text.join(args, " ")} failed: ${result.stderr.trim()}" }
+    }
+    out
+}
+
+fn git_text(root: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let out = git_bytes(root, args, "")?
+    std.text.from_utf8_lossy(out)
+}
+
+fn repo_root(dir: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let root = git_text(dir, ["rev-parse", "--show-toplevel"])?
+    root.strip_suffix("\n") ?? root
+}
+
+fn default_base(root: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let branch = git_text(root, ["rev-parse", "--abbrev-ref", "origin/HEAD"]) ?? ""
+    if !branch.is_empty() { return branch.trim() }
+    for name in ["origin/main", "origin/master", "main", "master"] {
+        if !(rev_parse(root, name) ?? "").is_empty() { return name.clone() }
+    }
+    fail Problem { message: "no default branch found: pass --base <ref>" }
+}
+
+fn merge_base(root: str, base: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    git_text(root, ["merge-base", "--", "HEAD", base.clone()])?.trim()
+}
+
+fn rev_parse(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    git_text(root, ["rev-parse", "--verify", "--end-of-options", "$rev^{commit}"])?.trim()
+}
+
+fn github_url(root: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    if !git_text(root, ["remote"])?.lines().contains("origin") { return "" }
+    let remote = git_text(root, ["remote", "get-url", "origin"])?.trim()
+    let scheme = remote.find("://") ?? remote.len()
+    let addr = if scheme == remote.len() { remote } else { remote[scheme + 3..].clone() }
+    let at = addr.find("@") ?? addr.len()
+    let start = if at < (addr.find("/") ?? addr.len()) { at + 1 } else { 0u64 }
+    for host in ["github.com:", "github.com/"] {
+        if !addr.matches_at(start, host) { continue }
+        let tail = addr[start + host.len()..].clone().trim_matches("/")
+        let path = tail.strip_suffix(".git") ?? tail
+        let slash = path.find("/") ?? 0
+        if slash > 0 && slash + 1 < path.len() && !path[slash + 1..].contains("/") { return "https://github.com/$path" }
+    }
+    ""
+}
+
+fn is_source(path: str) -> bool {
+    let dot = path.rfind(".") ?? path.len()
+    let ext: view str = path[dot..]
+    if !(ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts" ||
+         ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs") { return false }
+    let stem: view str = path[..dot]
+    if stem.ends_with(".test") || stem.ends_with(".spec") || path.ends_with(".min.js") { return false }
+    if stem.ends_with(".d") && (ext == ".ts" || ext == ".mts" || ext == ".cts") { return false }
+    for dir in path.split_views("/") {
+        if dir == "_generated" || dir == "node_modules" || dir == "test" || dir == "tests" || dir == "__tests__" || dir == "e2e" { return false }
+    }
+    true
+}
+
+// One UTF-16 code unit needs at most three UTF-8 bytes.
+const GIT_MAX_UNITS: u64 = 1_000_000
+const GIT_BANNER_UNITS: u64 = 1000
+fn git_prefix_len(text: str, max: u64) -> u64 {
+    if text.len() <= max { return text.len() }
+    let units = 0u64
+    let at = 0u64
+    while at < text.len() && units < max {
+        let rune = std.text.decode_char(text, at)
+        units += if rune.c > 65535 { 2 } else { 1 }
+        if units > max { break }
+        at += rune.len
+    }
+    at
+}
+
+fn git_scannable(text: str) -> bool {
+    if git_prefix_len(text, GIT_MAX_UNITS) != text.len() { return false }
+    let end = if text.starts_with("#!") { text.find("\n") ?? text.len() } else { 0u64 }
+    while end < text.len() && end < 3 * GIT_BANNER_UNITS {
+        let rune = std.text.decode_char(text, end)
+        if rune.c == 65279 || (rune.c != 133 && std.text.is_whitespace(rune.c)) {
+            end += rune.len
+        } else if text.matches_at(end, "//") {
+            end = text.find_from("\n", end + 2) ?? text.len()
+        } else if text.matches_at(end, "/*") {
+            let close = text.find_from("*/", end + 2) ?? text.len()
+            if close == text.len() { break }
+            end = close + 2
+        } else {
+            break
+        }
+    }
+    if end == 0 { return true }
+    let limit = git_prefix_len(text[..end], GIT_BANNER_UNITS)
+    let banner = std.text.ascii_lower_str(text[..limit].clone())
+    !(banner.contains("@generated") || banner.contains("autogenerated") || banner.contains("auto-generated") || banner.contains("do not edit"))
+}
+
+fn git_read_source(root: str, path: str) -> Option<Source> needs { std.sys.Fs } fails { Problem } {
+    // Resolve parents too, since a tracked directory can be replaced by a link.
+    let text = try {
+        let real = std.sys.Fs.resolve(std.path.join(root, path))?
+        if root != "/" && !real.starts_with("$root/") {
+            fail Problem { message: "refusing to read $path outside the checkout" }
+        }
+        let stat = std.sys.Fs.stat(real)?
+        if !(stat.kind is .File) || stat.len > 3 * GIT_MAX_UNITS { return .None }
+        std.text.from_utf8_lossy(std.sys.Fs.read(real)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir | .IsDir { return .None }
+            fail Problem { message: "cannot read $path: $kind" }
+        },
+        _ => ?
+    }
+    if !git_scannable(text) { return .None }
+    .Some(Source { path: path.clone(), text })
+}
+
+// Ask Git once for both the comparison set and new files in a change.
+fn source_paths(root: str) -> (Vec<str>, Vec<Change>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let raw = git_text(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"])?
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    let untracked: Vec<Change> = []
+    for entry in raw.split_views("\0") {
+        if entry.is_empty() { continue }
+        let path = entry[2..].clone()
+        if is_source(path) && seen.insert(path.clone()) {
+            if entry.starts_with("? ") { untracked.push(Change { old: "", path: path.clone() }) }
+            paths.push(move path)
+        }
+    }
+    paths.sort()
+    (move paths, move untracked)
+}
+
+fn read_sources(root: str, move paths: Vec<str>) -> Vec<Source> needs { std.sys.Fs } fails { Problem } {
+    let files: Vec<Source> = []
+    for path in move paths {
+        if git_read_source(root, path)? is .Some(file) { files.push(move file) }
+    }
+    move files
+}
+
+fn tree(root: str) -> Vec<Source> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let (paths, _) = source_paths(root)?
+    read_sources(root, move paths)?
+}
+
+fn snapshot(root: str, rev: str) -> Vec<Source> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let raw = git_text(root, ["ls-tree", "-r", "-l", "-z", "--end-of-options", rev.clone()])?
+    let paths: Vec<str> = []
+    let ids = ""
+    for entry in raw.split_views("\0") {
+        if entry.is_empty() { continue }
+        let tab = entry.find("\t") ?? entry.len()
+        let fields = entry[..tab].clone().split_whitespace()
+        if fields.len() != 4 || tab == entry.len() { fail Problem { message: "incomplete git ls-tree record" } }
+        let path: view str = entry[tab + 1..]
+        if fields[1] == "blob" && is_source(path) {
+            let len = std.num.parse_u64(fields[3]) ?? std.u64.MAX
+            if len == std.u64.MAX { fail Problem { message: "git ls-tree: missing blob size for $path" } }
+            if len > 3 * GIT_MAX_UNITS { continue }
+            paths.push(path.to_owned())
+            ids.push(fields[2])
+            ids.push("\n")
+        }
+    }
+    if paths.is_empty() { return [] }
+    let bytes = git_bytes(root, ["cat-file", "--batch"], ids)?
+    let at = 0u64
+    let files: Vec<Source> = []
+    for path in paths {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        let header = std.text.from_utf8_lossy(bytes.view_range(at, end))
+        let parts = header.split(" ")
+        let size = if parts.len() == 3 && parts[1] == "blob" { std.num.parse_u64(parts[2]) ?? bytes.len() } else { bytes.len() }
+        if end == bytes.len() || size >= bytes.len() - end - 1 || bytes.view_of()[end + 1 + size] != '\n' {
+            fail Problem { message: "git cat-file: unexpected header for $path: $header" }
+        }
+        at = end + 2 + size
+        let text = std.text.from_utf8_lossy(bytes.view_range(end + 1, at - 1))
+        if git_scannable(text) { files.push(Source { path: path.clone(), text }) }
+    }
+    if at != bytes.len() { fail Problem { message: "unexpected trailing data in git cat-file output" } }
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    files
+}
+
+fn changed(root: str, since: str) -> Vec<Change> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let raw = git_text(root, ["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=AMR", "--end-of-options", since.clone(), "--"])?
+    let fields = raw.split_views("\0")
+    let changes: Vec<Change> = []
+    let at = 0u64
+    while at < fields.len() && !fields[at].is_empty() {
+        let next = at + if fields[at].starts_with("R") { 2u64 } else { 1u64 }
+        if next >= fields.len() || fields[next].is_empty() { fail Problem { message: "incomplete git diff path record" } }
+        let old = if fields[at] == "A" { "" } else { fields[at + 1].to_owned() }
+        changes.push(Change { old, path: fields[next].to_owned() })
+        at = next + 1
+    }
+    changes
+}
+
+fn git_range(field: str) -> (u64, u64) fails { Problem } {
+    let parts = field[1..].clone().split(",")
+    if parts.len() <= 2 {
+        let first = std.num.parse_u64(parts[0]) ?? std.u64.MAX
+        let count = if parts.len() == 1 { 1u64 } else { std.num.parse_u64(parts[1]) ?? std.u64.MAX }
+        if first != std.u64.MAX && count != std.u64.MAX { return (first, count) }
+    }
+    fail Problem { message: "invalid git diff range: $field" }
+}
+
+fn git_break_before(scan: Scan, token: u64) -> bool {
+    let gap: view str = scan.text[scan.tokens[token - 1].end..scan.tokens[token].start]
+    for c in gap.chars() {
+        if c == '\n' || c == '\r' || c == 8232 || c == 8233 { return true }
+    }
+    false
+}
+
+// Keep line breaks between tokens. A break after "return" can change what runs.
+fn git_code_changed(before: Scan, after: Scan, h: Hunk) -> bool {
+    if before.path.is_empty() { return true }
+    let (a, end_a) = tokens_on_lines(before, h.old_start, h.old_count)
+    let (b, end_b) = tokens_on_lines(after, h.new_start, h.new_count)
+    if end_a - a != end_b - b { return true }
+    for i in 0..(end_a - a) {
+        if token_text(before, a + i) != token_text(after, b + i) { return true }
+        if i > 0 && git_break_before(before, a + i) != git_break_before(after, b + i) { return true }
+    }
+    false
+}
+
+fn line_hunks(root: str, since: str, old: str, before: Scan, after: Scan) -> Vec<Hunk> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let patch = git_text(root, [
+        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text",
+        "--unified=0", "--end-of-options", "$since:$old", "--", after.path.clone()
+    ])?
+    let hunks: Vec<Hunk> = []
+    for line in patch.split_views("\n") {
+        if !line.starts_with("@@ -") { continue }
+        let fields = line.to_owned().splitn(" ", 5)
+        if fields.len() < 4 || !fields[2].starts_with("+") || !fields[3].starts_with("@@") {
+            fail Problem { message: "invalid git diff header: $line" }
+        }
+        let (old_start, old_count) = git_range(fields[1])?
+        let (new_start, new_count) = git_range(fields[2])?
+        let h = Hunk { old_start, old_count, new_start, new_count, code: false }
+        h.code = git_code_changed(before, after, h)
+        hunks.push(move h)
+    }
+    hunks
+}

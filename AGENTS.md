@@ -23,16 +23,16 @@ Run the affected project’s checks and repeat the scan. Moving, splitting or re
 
 | What to check | How it is checked |
 | --- | --- |
-| Types and the change check, before each commit | Run `fleet offload bun run check` on Nico’s fleet or `bun run check` in a standalone checkout. This runs `typecheck` and the command’s regression test. |
+| Types and the change check, before each commit | Run `fleet offload bun run check` on Nico’s fleet or `bun run check` in a standalone checkout. This checks, lints, tests and builds the Blood package and runs the command’s regression test. |
 | A change to detection or output | Follow the [scanner checks](src/AGENTS.md#checking-a-change). The typecheck cannot establish which copies are found. |
 
 ## Environment
 
-The command runs from a linked checkout. It needs no environment file or credentials. There is no hosted deployment, Preview or production gate. Leave the GitHub hosting topic empty because each machine runs its own copy.
+The command is a native Blood executable that calls Git. Bun runs the development checks and links the executable. CI verifies a specific Blood release by checksum because the pre-alpha compiler makes incompatible changes. When upgrading, retest the parser against the previous build. It needs no environment file or credentials. There is no hosted deployment, Preview or production gate. Leave the GitHub hosting topic empty because each machine runs its own copy.
 
 ## Publish
 
-On the final commit, use `sudxcontrol lane` as described in [sudxhome’s merge procedure](https://github.com/sudx-io/sudxhome/blob/main/approvals.md). To verify an update on a machine, run its installed command after its linked checkout pulls `main` and runs `bun install`, which precompiles the parser.
+On the final commit, use `sudxcontrol lane` as described in [sudxhome’s merge procedure](https://github.com/sudx-io/sudxhome/blob/main/approvals.md). To verify an update on a machine, run its installed command after its linked checkout pulls `main` and runs `bun install` to build the executable and `bun link` to refresh its target.
 
 When refreshing Nico’s shared copy report, upload the result as `nicoslop-copies.html` to preserve the existing link.
 

@@ -4,18 +4,19 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+const cli = join(import.meta.dir, '../dist/nicoslop');
+const source = [
+  'export function total(rows: number[]) {',
+  '  const positive = rows.filter(value => value > 0);',
+  '  const capped = positive.map(value => Math.min(value, 100));',
+  '  const sum = capped.reduce((total, value) => total + value, 0);',
+  '  return Math.round(sum / Math.max(capped.length, 1));',
+  '}',
+].join('\n') + '\n';
+
 test('the change check follows renamed copies to their current source lines', () => {
   const root = mkdtempSync(join(tmpdir(), 'nicoslop-change-'));
-  const cli = join(import.meta.dir, '../src/cli.ts');
   const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', TMPDIR: join(root, '.git') };
-  const source = [
-    'export function total(rows: number[]) {',
-    '  const positive = rows.filter(value => value > 0);',
-    '  const capped = positive.map(value => Math.min(value, 100));',
-    '  const sum = capped.reduce((total, value) => total + value, 0);',
-    '  return Math.round(sum / Math.max(capped.length, 1));',
-    '}',
-  ].join('\n') + '\n';
   const edited = source.replace('Math.min', 'Math.max');
   const from = 'two\nlines.ts';
   const to = 'moved twin.ts';
@@ -23,7 +24,7 @@ test('the change check follows renamed copies to their current source lines', ()
     '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args,
   ], { cwd: root, env, stdio: 'pipe' });
   function check(untouched?: string) {
-    const result = Bun.spawnSync([process.execPath, cli, '-C', root, '--base', 'HEAD', '--json'], { env });
+    const result = Bun.spawnSync([cli, '-C', root, '--base', 'HEAD', '--json'], { env });
     expect(result.stderr.toString()).toBe('');
     expect(result.exitCode).toBe(untouched ? 1 : 0);
     const report = JSON.parse(result.stdout.toString());
@@ -62,3 +63,179 @@ test('the change check follows renamed copies to their current source lines', ()
     rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+const twin = source.replaceAll('rows', 'entries');
+type Kind = 'identical' | 'nearly_identical' | 'loosely_similar' | 'none';
+const cases: [string, string, string, Kind, number, string][] = [];
+function copy(name: string, a: string, b: string, size: number, kind: Kind = 'identical', ext = 'ts') {
+  cases.push([name, a, b, kind, size, ext]);
+}
+function beforeTwin(name: string, prefix: string, ext = 'ts') {
+  copy(name, prefix + '\n' + source, twin, 6, 'nearly_identical', ext);
+}
+
+const signature = '<T>(path: string): Promise<T>';
+for (const member of ['ping(): void', 'meta: { id: string }', 'onError: (err: Error) => void']) {
+  beforeTwin(member, `interface Client { ${member}; ${signature}; }`, 'tsx');
+}
+for (const type of [`[{ ${signature} }, number]`, `Readonly<{ ${signature} }>`, `Record<string, { ${signature} }>`,
+  `string | { ${signature} }`, `{ ping(): void } & { ${signature} }`]) {
+  beforeTwin(type, `type Pair = ${type}`, 'tsx');
+}
+const jsx = "<Span>(note): don't</Span>";
+for (const declaration of [
+  `class Client { handler: { ${signature} }; }`,
+  `const { client }: { client: { ${signature} } } = getEnv();`,
+  `let client!: { ${signature} };`,
+  `type Box<T = { ${signature} }> = T;`,
+  `interface Box<T = { ${signature} }> { value: T; }`,
+  `interface Client { fn(): void\n${signature}; }`,
+  `interface Client { config: { name: string }\n${signature} }`,
+  `type Client = { ping(): Promise<string>\n${signature} }`,
+  'function View() { log(); <Span>(note): a backtick `</Span>; }',
+  'const View = () => { function f() {}\n/foo`bar/.test(s); }',
+  'const View = () => { log(); <Span>(note): a backtick `</Span>; }',
+  'const view = { render: () => { <Span>(note): a backtick `</Span>; } };',
+  `type Fn = (x: string) => { ${signature} };`,
+  `let fn: () => { ${signature} };`,
+  `export function View(ready: boolean) {
+    return <div>{ready ? (<Empty />) : (${jsx})}</div>;
+  }`,
+]) beforeTwin(declaration, declaration, 'tsx');
+const card = source.replace('  const positive', `  const el = <Box footer={${jsx}} />;\n  const positive`);
+copy('JSX attribute', card, card.replaceAll('rows', 'entries'), 7, 'nearly_identical', 'tsx');
+
+for (const expr of ['<Box>{function () {} / rates.fuel / 2}</Box>', '`price: ${\nfunction () {} / rates.fuel / 2}`']) {
+  const view = source.replace('const positive', `const label = ${expr};\n  const positive`);
+  const template = expr.startsWith('`');
+  copy('division in ' + expr, view, view.replace('rates.fuel', 'rates.currency'), template ? 8 : 0, template ? 'loosely_similar' : 'none', 'tsx');
+}
+const lines = (make: (i: number) => string) => Array.from({ length: 5 }, (_, i) => make(i)).join('\n');
+const call = (i: number) => `process${i}(input.name, input.first, input.last, input.type)`;
+const props = lines(i => `item${i}: ${call(i)},`);
+const object = `const other = {\n${props}\n};`;
+for (const stmt of [`const el = ready ? getA() : { note: ${jsx},\n${props}\n};`,
+  `render(ready ? a : { note: ${jsx},\n${props}\n});`]) {
+  copy('JSX in conditional object', stmt, object, 5, 'identical', 'tsx');
+}
+for (const member of [`note: ${jsx}`, 'get\n"mode"() { return 1; }', 'get count(): number\n{ return 1; }',
+  'run: function run(x: number): number\n{ return x; }', 'box: class Box\n{ value = 1; }']) {
+  copy(member, `const views = { ${member},\n${props}\n};`, object, 5, 'identical', member.includes(jsx) ? 'tsx' : 'ts');
+}
+copy('object comparisons', `const p = { lo: a < b,\n${props}\nhi: c > (limit + 1) };`, object, 5);
+const elements = lines(i => call(i) + ',');
+const sums = lines(i => `input.a${i} + input.b${i} + input.c${i} + input.d${i},`);
+copy('arithmetic between comparisons', `const p = [a < b,\n${sums}\nc > (limit + 1)];`, `const q = [\n${sums}\n];`, 5);
+copy('array comparisons', `const p = [a < b,\n${elements}\nc > (limit + 1)];`, `const q = [\n${elements}\n];`, 5);
+for (const op of ['<=', '>=', '^', '+=']) {
+  const values = lines(i => `input.a${i}.x.y ${op} input.b${i}.z.w,`);
+  copy('array with ' + op, `const p = [a < b,\n${values}\nc > (limit + 1)];`, `const q = [\n${values}\n];`, 5);
+}
+const fields = lines(i => `input.entries.behavior.number${i}.record.current.value.checked,`);
+copy('JS left shift', `const p = [a < b,\n${fields}\nc << d, e > (limit + 1)];`, `const q = [\n${fields}\n];`, 5, 'identical', 'js');
+copy('JS shift', `const p = [a < b, c < d,\n${fields}\ne >> (bits + 1)];`, `const q = [\n${fields}\n];`, 5, 'identical', 'js');
+const calls = lines(call);
+for (const end of ['`hello`', '0', '"ok"', 'limit()', 'values[0]']) {
+  copy(`line ending ${end}`, `const low = x < ${end}\n${calls}\nconst high = z > (limit + tolerance)`, calls, 5);
+  beforeTwin(`declaration after ${end}`, 'const x = ' + end + '\nfunction noop() {}\n/foo`bar/.test(s)');
+}
+const shift = `export function shift(alpha: number, beta: number, gamma: number) {
+  const first = alpha < 0
+  const second = beta < 10
+  const shifted = gamma >> 2
+  const r = compute(first, second, shifted, alpha, beta, gamma)
+  return format(r, shifted, alpha, beta, gamma)
+}`;
+for (const expr of ['compute(alpha < 0, beta < 10, gamma >> 2)', '[alpha < 0, beta < 10, gamma >> 2]', 'compute(alpha < 0, beta < 10, gamma >>> beta)', 'compute(alpha < 0, beta < 10, gamma >> -beta)']) {
+  const inline = `export function shift(alpha: number, beta: number, gamma: number) {
+  const r = ${expr}
+  const shifted = gamma * 3
+  const amount = compute(r, alpha, beta, gamma, shifted)
+  return format(amount, shifted, alpha, beta, gamma)
+}`;
+  copy(expr, inline, inline.replaceAll('gamma', 'g').replaceAll('beta', 'b').replaceAll('alpha', 'a'), 6, 'nearly_identical');
+}
+copy('shift after comparisons', shift, shift.replaceAll('gamma', 'g').replaceAll('beta', 'b').replaceAll('alpha', 'a'), 7, 'nearly_identical');
+for (const prefix of ['type Item = Base & { id: string }', 'type Item = { x: number } | { y: number }',
+  'type Item<T> = T extends string ? { a: T } : { b: number }', 'let item: { id: string }', 'first: second: {}',
+  'function f(): api.interface { return val; }', 'class Child extends ns.class {}', 'function f(): { a: string } | null { return null; }', 'function f(): { a: string }[] { return []; }',
+  'function f(): -1 | 0 | 1 { return 0; }', 'function f<T>(): T extends string ? 1 : 0 { throw 0; }',
+  'type Box = Array<string>\nfunction noop() {}', 'const items = raw as Array<string>\nfunction noop() {}']) {
+  beforeTwin(prefix, prefix + '\n/foo`bar/.test(s)');
+}
+for (const header of ['class Child implements A, B', 'interface Child extends A, B',
+  'function f(): A & B', 'function f(): () => void', 'function f(): "ok"']) {
+  beforeTwin(header, header + ' {}\n/foo`bar/.test(s)');
+}
+const annotated = `class Box {
+  data: Array<string>=[];
+  read() {
+    const out = this.data.map(value => count(value.length, value.trim(), value.toUpperCase()));
+    return total(out.length, this.data.length, out.at(0), out.at(-1));
+  }
+}`;
+copy('field assignment', annotated, annotated.replace('>=', '> ='), 7);
+for (const type of ['Check <T, number> extends T ? string : never', 'Type <abstract\nnew (data: Entry, format: Descriptor) => Result>']) {
+  const typed = source.replace('total(rows:', `total<T>(arg: ${type}, rows:`);
+  copy(type, typed, typed.replace(' <', '<').replace('\nnew', ' new').replaceAll('rows', 'entries'), typed.split('\n').length - 1, 'nearly_identical');
+}
+for (const op of ['instanceof', 'in']) {
+  const initial = source.replace('const positive', `const check = service.acquire<Record<Key, Task>>\n    ${op} config.Ctor, positive`);
+  copy(op, initial, initial.replaceAll('positive', 'valid'), 7, 'nearly_identical');
+}
+for (const loop of ['for (const row of input)', 'while (ok)']) {
+  const nested = `function check() {
+    if (flag)
+      for (const input of matrix)
+        ${loop} consume(input);
+    else {
+      ${lines(i => call(i) + ';')}
+    }
+  }`;
+  copy(loop, nested, nested.replaceAll('input', 'other'), 0, 'none');
+}
+const members = `interface Child extends ns.Base\n{\n${lines(i => `item${i}: Map<string, Record<string, number>>,`)}
+item5: Map<string, Record<string, number>>,
+}`;
+copy('qualified interface', members, members.replace('ns.Base', 'Base').replace('Child', 'Other'), 6);
+const block = `{\n${lines(i => call(i) + ';')}\nfinish(input.name, input.type);\n}`;
+const labelled = `function check() {
+  for (const input of matrix)
+    outer: if (flag) doA(input);
+    else {
+      ${lines(i => call(i) + ';')}
+    }
+}`;
+for (const loop of [labelled, labelled.replace('outer:', 'do').replace('    }', '    } while (ready);')]) {
+  copy('loop local', loop, loop.replaceAll('input', 'other'), 11, 'nearly_identical');
+  copy('loop free name', loop, loop.replace('const input', 'const other').replace('doA(input)', 'doA(other)'), 0, 'none');
+}
+copy('label after else', 'if (flag) noop(); else outer: ' + block, 'function f() ' + block, 6);
+copy('label after do', 'do outer: ' + block + ' while (flag);', 'function f() ' + block, 6);
+
+for (const access of ['obj.switch()', 'obj.class', 'obj.interface', 'obj.enum', 'obj?.class', 'obj.const', 'obj.default', 'obj.let', 'obj.extends']) {
+  copy(access, access + '\n' + block, 'function f() ' + block, 6);
+}
+
+test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {
+  const root = mkdtempSync(join(tmpdir(), 'nicoslop-parser-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    writeFileSync(join(root, 'a.' + ext), a);
+    writeFileSync(join(root, 'b.' + ext), b);
+    const report = execFileSync(cli, ['-C', root, 'repo', '--json'], {
+      env: { ...process.env, TMPDIR: join(root, '.git') },
+    });
+    const scan = JSON.parse(report.toString());
+    expect(scan.files).toBe(2);
+    expect(scan.groups).toBe(kind === 'none' ? 0 : 1);
+    if (kind !== 'none') {
+      const match = scan.worst[0];
+      expect(match.kind).toBe(kind);
+      expect(match.lines).toBe(size);
+      expect(match.places.map((place: { path: string }) => place.path)).toEqual(['a.' + ext, 'b.' + ext]);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

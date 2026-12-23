@@ -1,0 +1,407 @@
+namespace nicoslop
+
+const MIN_CORE: u64 = 14
+const MAX_CONTENT: u64 = 1500
+const MAX_BUCKET: u64 = 50
+const BANDS: u64 = 20
+const ROWS: u64 = 3
+const HASHES: u64 = BANDS * ROWS
+
+// Syntax contributes no evidence. Give content tokens IDs in scan order, even in
+// files without windows, since the IDs determine the MinHash signatures.
+struct Content {
+    codes: Vec<u32>, names: Vec<u32>, at: Vec<u64>
+}
+
+struct Vocabulary {
+    visible: Map<str, ()>, locals: Map<str, ()>
+}
+
+fn content_of(scan: Scan, start: u64, end: u64, mut ids: Vocabulary) -> Content {
+    let result = Content { codes: [], names: [], at: Vec.with_capacity(end - start + 1) }
+    for i in start..end {
+        result.at.push(result.codes.len())
+        let kind = scan.tokens[i].kind
+        if kind == SYNTAX { continue }
+        let text: view str = token_text(scan, i)
+        if kind == LOCAL {
+            let index = if text.contains("\\") {
+                ids.locals.ensure(identifier_name(text.to_owned()), ())
+            } else {
+                ids.locals.ensure_str(text, ())
+            }
+            result.names.push(index.to_u32() + 1)
+            result.codes.push(0)
+        } else {
+            result.codes.push(ids.visible.ensure_str(text, ()).to_u32() + 1)
+            result.names.push(0)
+        }
+    }
+    result.at.push(result.codes.len())
+    result
+}
+
+@overflow(wrap)
+fn minhash_mix(input: u32) -> u32 {
+    let h = (input ^ (input >> 16)) * 0x7feb352d
+    h = (h ^ (h >> 15)) * 0x846ca68b
+    h ^ (h >> 16)
+}
+
+// For each window, take 60 minima over its overlapping triples of content tokens.
+// When the previous minimum is still inside, only check newly added triples.
+fn signatures(c: Content, windows: Vec<Occ>, file: u64, mut units: Vec<Occ>, mut sig: Vec<u32>) {
+    if c.codes.len() < 3 || windows.is_empty() { return }
+    let triples = Vec.with_capacity<u32>(c.codes.len() - 2)
+    for i in 0..(c.codes.len() - 2) {
+        triples.push(minhash_mix(minhash_mix(minhash_mix(c.codes[i]) ^ c.codes[i + 1]) ^ c.codes[i + 2]))
+    }
+    let least_at = [0u64; 60]
+    let seeds = [0u32; 60]
+    for j in 0..HASHES { seeds[j] = minhash_mix(j.to_u32() + 1) }
+    let prev_start = 0u64
+    let prev_end = 0u64
+    for window in windows {
+        let start = c.at[window.start]
+        let size = c.at[window.end] - start
+        if size < 3 || size > MAX_CONTENT { continue }
+        let end = start + size - 2
+        let unit = window
+        unit.file = file
+        units.push(unit)
+        let overlaps = prev_end > 0 && prev_start <= start && start <= prev_end && prev_end <= end
+        for j in 0..HASHES {
+            let keep = overlaps && least_at[j] >= start
+            let least = if keep { sig[sig.len() - HASHES] } else { std.u32.MAX }
+            let at = if keep { least_at[j] } else { start }
+            let first = if keep { prev_end } else { start }
+            for i in first..end {
+                let value = minhash_mix(triples[i] ^ seeds[j])
+                if value < least {
+                    least = value
+                    at = i
+                }
+            }
+            sig.push(least)
+            least_at[j] = at
+        }
+        prev_start = start
+        prev_end = end
+    }
+}
+
+// A pair sharing any three-hash band is a candidate. Skip boilerplate buckets
+// entirely, and preserve the first band's insertion order for ties during joins.
+fn similar_candidates(n: u64, sig: Vec<u32>) -> Set<u64> {
+    let found: Set<u64> = Set.new()
+    // Reuse the small vectors across bands so each candidate bucket only
+    // needs storage once, even if its signatures change at every band.
+    let slots = Map.with_capacity<u32, ()>(n)
+    let buckets = Vec.filled(n, Vec.new<u64>())
+    for band in 0..BANDS {
+        slots.clear()
+        for i in 0..n {
+            let h = band.to_u32()
+            let offset = (i * BANDS + band) * ROWS
+            for r in 0..ROWS { h = minhash_mix(h ^ sig[offset + r]) }
+            let slot = slots.ensure(h, ())
+            buckets[slot].push(i)
+        }
+        for k in 0..slots.len() {
+            let bucket: view Vec<u64> = buckets[k]
+            if bucket.len() > MAX_BUCKET { continue }
+            for i in 0..bucket.len() {
+                for j in (i + 1)..bucket.len() {
+                    let _ = found.insert(bucket[i] * n + bucket[j])
+                }
+            }
+        }
+        for k in 0..slots.len() { buckets[k].clear() }
+    }
+    found
+}
+
+// Rectangular LCS table and reverse path, reused across both passes and all pairs.
+struct Alignment {
+    table: Vec<u16>, steps: Vec<(u64, u64)>
+}
+
+@derive(Copy, Eq)
+enum Similarity { Pending, Rejected, Partial, Full }
+
+fn align_tokens(a: [u32], b: [u32], mut work: Alignment) -> Similarity {
+    let n = a.len()
+    let m = b.len()
+    let longer = std.num.max(n, m)
+    let w = m + 1
+    let size = (n + 1) * w
+    if work.table.len() < size { work.table = Vec.filled(size, 0u16) }
+    let table = work.table.slice_mut(0, size)
+    for j in 0..w { table[j] = 0 }
+    for i in 1..=n {
+        let row = i * w
+        let prev = row - w
+        table[row] = 0
+        let x = a[i - 1]
+        for j in 1..=m {
+            table[row + j] = if x == b[j - 1] {
+                table[prev + j - 1] + 1
+            } else {
+                std.num.max(table[prev + j], table[row + j - 1])
+            }
+        }
+    }
+    if table[size - 1].to_u64() * 2 < longer { return .Rejected }
+    work.steps.clear()
+    let i = n
+    let j = m
+    let run = 0u64
+    let core = 0u64
+    while i > 0 && j > 0 {
+        let t = i * w + j
+        if a[i - 1] == b[j - 1] {
+            i -= 1
+            j -= 1
+            work.steps.push((i, j))
+            run += 1
+            core = std.num.max(core, run)
+        } else {
+            run = 0
+            // Equal scores always step up. This also determines local rename ties.
+            if table[t - w] >= table[t - 1] { i -= 1 } else { j -= 1 }
+        }
+    }
+    if core >= MIN_CORE { .Full } else { .Partial }
+}
+
+// Maximum-weight one-to-one matching by the Hungarian method. Rows and columns
+// start at one. Column zero starts an augmenting path, and row zero means free.
+fn rename_owners(weight: [i64], size: u64) -> Vec<u64> {
+    let width = size + 1
+    let rows = Vec.filled(width, 0i64)
+    let cols = Vec.filled(width, 0i64)
+    let owner = Vec.filled(width, 0u64)
+    let way = Vec.filled(width, 0u64)
+    for r in 1..width {
+        owner[0] = r
+        let col = 0u64
+        let slack = Vec.filled(width, std.i64.MAX)
+        let used = Vec.filled(width, false)
+        while owner[col] != 0 {
+            used[col] = true
+            let row = owner[col]
+            let delta = std.i64.MAX
+            let next = 0u64
+            for c in 1..width {
+                if used[c] { continue }
+                let cost = -weight[row * width + c] - rows[row] - cols[c]
+                if cost < slack[c] {
+                    slack[c] = cost
+                    way[c] = col
+                }
+                if slack[c] < delta {
+                    delta = slack[c]
+                    next = c
+                }
+            }
+            for c in 0..width {
+                if used[c] {
+                    rows[owner[c]] += delta
+                    cols[c] -= delta
+                } else {
+                    slack[c] -= delta
+                }
+            }
+            col = next
+        }
+        while col != 0 {
+            let prev = way[col]
+            owner[col] = owner[prev]
+            col = prev
+        }
+    }
+    owner
+}
+
+// Preserve insertion order within each source row when assigning columns.
+// This fixes which renaming wins when two have the same total weight.
+fn best_renaming(counts: Map<u32, Vec<u32>>) -> Map<u32, u32> {
+    let columns: Map<u32, ()> = Map.new()
+    for row in counts.values_view() {
+        for name in row { let _ = columns.ensure(name, ()) }
+    }
+    let size = std.num.max(counts.len(), columns.len())
+    let width = size + 1
+    let weight = Vec.filled(width * width, 0i64)
+    for r in 0..counts.len() {
+        for name in counts.values_view()[r] {
+            let c = columns.ensure(name, ()) + 1
+            weight[(r + 1) * width + c] += 1
+        }
+    }
+    let owner = rename_owners(weight, size)
+    let result: Map<u32, u32> = Map.new()
+    for c in 1..=columns.len() {
+        let r = owner[c]
+        if weight[r * width + c] > 0 {
+            result.insert(counts.keys_view()[r - 1], columns.keys_view()[c - 1])
+        }
+    }
+    result
+}
+
+fn align_content(a: [u32], b: [u32], names_a: [u32], names_b: [u32], mut work: Alignment) -> Similarity {
+    let longer = std.num.max(a.len(), b.len())
+    if longer == 0 || longer > MAX_CONTENT || std.num.min(a.len(), b.len()) * 2 < longer { return .Rejected }
+    // First allow any local to match any other. When every aligned name maps
+    // one-to-one, this path is already optimal under the stricter rules.
+    let loose = align_tokens(a, b, mut work)
+    if loose == .Rejected { return .Rejected }
+    let counts: Map<u32, Vec<u32>> = Map.new()
+    let reverse: Map<u32, u32> = Map.new()
+    let conflict = false
+    for step in work.steps {
+        let from = names_a[step.0]
+        if from == 0 { continue }
+        let to = names_b[step.1]
+        let row = counts.ensure_default(from)
+        counts.push_at(row, to)
+        let col = reverse.ensure(to, from)
+        if counts.values_view()[row][0] != to || reverse.values_view()[col] != from { conflict = true }
+    }
+    if !conflict { return loose }
+    // Give renamed locals the target's ID with the high bit set. Unmapped
+    // source names remain zero, which cannot match any target token.
+    let renaming = best_renaming(counts)
+    let left = Vec.with_capacity<u32>(a.len())
+    let right = Vec.with_capacity<u32>(b.len())
+    for i in 0..a.len() {
+        let id = renaming.get(names_a[i]) ?? 0u32
+        left.push(if id > 0 { id | 0x80000000 } else { a[i] })
+    }
+    for j in 0..b.len() {
+        right.push(if b[j] == 0 { names_b[j] | 0x80000000 } else { b[j] })
+    }
+    align_tokens(left, right, mut work)
+}
+
+fn similar_overlap(a: Occ, b: Occ) -> bool {
+    a.file == b.file && a.start < b.end && b.start < a.end
+}
+
+// Group construction can ask about two arbitrary stretches outside the candidate set.
+fn similar_pair(scans: Vec<Scan>, a: Occ, b: Occ) -> bool {
+    if similar_overlap(a, b) { return false }
+    let ids = Vocabulary { visible: Map.new(), locals: Map.new() }
+    let x = content_of(scans[a.file], a.start, a.end, mut ids)
+    let y = content_of(scans[b.file], b.start, b.end, mut ids)
+    let work = Alignment { table: [], steps: [] }
+    align_content(x.codes, y.codes, x.names, y.names, mut work) == .Full
+}
+
+fn similar_match(content: Vec<Content>, a: Occ, b: Occ, mut work: Alignment) -> Similarity {
+    if similar_overlap(a, b) { return .Rejected }
+    let x: view Content = content[a.file]
+    let y: view Content = content[b.file]
+    let x0 = x.at[a.start]
+    let x1 = x.at[a.end]
+    let y0 = y.at[b.start]
+    let y1 = y.at[b.end]
+    align_content(x.codes.view_of()[x0..x1], y.codes.view_of()[y0..y1],
+                  x.names.view_of()[x0..x1], y.names.view_of()[y0..y1], mut work)
+}
+
+fn extend_similar(first: Occ, next: Occ) -> Occ {
+    let result = first
+    result.first = std.num.min(first.first, next.first)
+    result.last = std.num.max(first.last, next.last)
+    result.start = std.num.min(first.start, next.start)
+    result.end = std.num.max(first.end, next.end)
+    result
+}
+
+struct SimilarRun { a: Occ, b: Occ, quality: Similarity }
+
+fn within_limit(content: Vec<Content>, occ: Occ) -> bool {
+    let at: view Vec<u64> = content[occ.file].at
+    at[occ.end] - at[occ.start] <= MAX_CONTENT
+}
+
+// Only join if both sides overlap their predecessor, without touching each
+// other. A joined stretch needs a fresh alignment, as does a reversed pair.
+fn join_similar(content: Vec<Content>, units: Vec<Occ>, found: [u64], status: Vec<Similarity>, mut work: Alignment) -> Vec<(Occ, Occ)> {
+    let by_list: Map<(u64, u64, u64, u64), Vec<SimilarRun>> = Map.new()
+    for i in 0..found.len() {
+        if status[i] == .Pending || status[i] == .Rejected { continue }
+        let x = units[found[i] / units.len()]
+        let y = units[found[i] % units.len()]
+        let ordered = (x.file, x.list, x.first) < (y.file, y.list, y.first)
+        let pair = if ordered {
+            SimilarRun { a: x, b: y, quality: status[i] }
+        } else {
+            SimilarRun { a: y, b: x, quality: .Pending }
+        }
+        by_list.push_entry((pair.a.file, pair.a.list, pair.b.file, pair.b.list), pair)
+    }
+    let joined: Vec<(Occ, Occ)> = []
+    let buckets = by_list.values_view_mut()
+    for bucket in mut buckets {
+        bucket.sort_by { p, q => p.a.first.cmp(q.a.first).then(p.b.first.cmp(q.b.first)) }
+        let current = bucket[0].clone()
+        for i in 1..=bucket.len() {
+            if i < bucket.len() && similar_overlap(current.a, bucket[i].a) && similar_overlap(current.b, bucket[i].b) {
+                let a = extend_similar(current.a, bucket[i].a)
+                let b = extend_similar(current.b, bucket[i].b)
+                if !similar_overlap(a, b) && within_limit(content, a) && within_limit(content, b) {
+                    current = SimilarRun { a, b, quality: .Pending }
+                    continue
+                }
+            }
+            if current.quality == .Pending {
+                current.quality = similar_match(content, current.a, current.b, mut work)
+            }
+            if current.quality == .Full { joined.push((current.a, current.b)) }
+            if i < bucket.len() { current = bucket[i].clone() }
+        }
+    }
+    joined
+}
+
+fn similar_pairs(scans: Vec<Scan>, touching: Set<str>) -> Vec<(Occ, Occ)> {
+    let content: Vec<Content> = []
+    let units: Vec<Occ> = []
+    let sig: Vec<u32> = []
+    let ids = Vocabulary { visible: Map.new(), locals: Map.new() }
+    let reached: Set<(u64, u64)> = Set.new()
+    for file in 0..scans.len() {
+        let scan: view Scan = scans[file]
+        let c = content_of(scan, 0, scan.tokens.len(), mut ids)
+        signatures(c, scan.windows, file, mut units, mut sig)
+        content.push(move c)
+        if touching.contains(scan.path) {
+            for window in scan.windows { let _ = reached.insert((file, window.list)) }
+        }
+    }
+    let found = similar_candidates(units.len(), sig)
+    let keys = found.items_view()
+    let status = Vec.filled(keys.len(), Similarity.Pending)
+    let work = Alignment { table: [], steps: [] }
+    // Partial matches can join into full copies. Follow them through untouched
+    // lists, keeping the original candidate order when the chains are complete.
+    loop {
+        let before = reached.len()
+        for i in 0..keys.len() {
+            if status[i] != .Pending { continue }
+            let a = units[keys[i] / units.len()]
+            let b = units[keys[i] % units.len()]
+            if !touching.is_empty() && !reached.contains((a.file, a.list)) && !reached.contains((b.file, b.list)) { continue }
+            status[i] = similar_match(content, a, b, mut work)
+            if !touching.is_empty() && status[i] != .Rejected {
+                let _ = reached.insert((a.file, a.list))
+                let _ = reached.insert((b.file, b.list))
+            }
+        }
+        if before == reached.len() { break }
+    }
+    join_similar(content, units, keys, status, mut work)
+}
