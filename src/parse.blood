@@ -1,347 +1,204 @@
 namespace nicoslop
 
-// Each list compares whole adjacent items. Binding patterns, call arguments,
-// indexes and tuples are grouped for navigation but aren't lists of copies.
-@derive(Copy)
-enum ListKind { Other, Statements, Members, Properties, Elements, Children, Cases, Branch, Pattern, Expression, Mapped }
+struct Norm { fixed: str, local: bool, code: bool }
 
+// A list of whole items to compare, each a range of tokens.
 @derive(Copy)
 struct Item { start: u64, end: u64 }
 
-struct Structure {
-    text: str, tokens: Vec<Lex>, pair: Vec<u64>, kinds: Vec<ListKind>
+// `await` outside a function is an operator only in a module, which isn't known until the whole file is read.
+fn Parser.loose_await(p: Parser, id: u64) -> bool {
+    let n = p.nodes[id]
+    if n.kind == .Name { return n.role != .Name && n.end > n.start && identifier_name(p.text[n.start..n.end]) == "await" }
+    if n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .Signature | .FunctionType | .TypeReference
+        | .ModuleBlock | .EnumDeclaration | .InterfaceDeclaration | .TypeAlias | .ImportDeclaration | .ImportEquals | .ExportSpecifier { return false }
+    let child = n.child
+    while child != 0 {
+        if p.nodes[child].kind == .Declare { return false }
+        if !(p.nodes[child].kind == .Block && n.kind is .Method | .AccessorDeclaration) && p.loose_await(child) { return true }
+        child = p.nodes[child].next
+    }
+    false
 }
 
-fn Structure.at(s: Structure, i: u64) -> view str { raw_at(s.text, s.tokens, i) }
-
-fn Structure.next(s: Structure, i: u64) -> u64 {
-    std.num.max(i, s.pair[i]) + 1
-}
-
-// Make each JSX element one expression to its parent. The inner angle
-// brackets of paired tags delimit a second list containing the JSX children.
-fn Structure.jsx(mut s: Structure) {
-    let pending: Vec<Item> = []
-    for i in 0..s.tokens.len() {
-        if s.at(i) != "<" || i + 1 == s.tokens.len() { continue }
-        let close = s.at(i + 1) == "/"
-        if !close && s.tokens[i + 1].tag != JSX_TAG && s.at(i + 1) != ">" { continue }
-        let end = i + 1
-        while end < s.tokens.len() && s.at(end) != ">" {
-            if s.at(end) == "{" { s.kinds[end] = .Expression }
-            end = s.next(end)
-        }
-        if end >= s.tokens.len() { continue }
-        if close {
-            let .Some(open) = pending.try_pop() else { continue }
-            s.pair[open.start] = end
-            s.pair[end] = open.start
-            s.pair[open.end] = i
-            s.pair[i] = open.end
-            s.kinds[open.start] = .Children
-            let child = open.end + 1
-            while child < i {
-                if s.at(child) == "{" { s.kinds[child] = .Expression }
-                child = s.next(child)
-            }
-        } else if s.at(end - 1) == "/" {
-            s.pair[i] = end
-            s.pair[end] = i
-        } else {
-            pending.push(Item { start: i, end })
+fn Parser.is_module(p: Parser) -> bool {
+    if p.import_meta { return true }
+    for id in p.stack {
+        let n = p.nodes[id]
+        let first = lex(p.text, n.pos, p.jsx).kind
+        if n.kind == .ImportDeclaration || first == .Export { return true }
+        let child = n.child
+        while child != 0 {
+            let kind = p.nodes[child].kind
+            if kind == .Export || (n.kind == .ImportEquals && kind == .Other) { return true }
+            child = p.nodes[child].next
         }
     }
+    false
 }
 
-// Look back through adjoining names and type arguments to the declaration.
-fn Structure.header(s: Structure, i: u64, floor: u64) -> u64 {
-    let j = i
-    while j > floor {
-        if s.pair[j - 1] >= j { break }
-        j = s.pair[j - 1]
-        let word: view str = s.at(j)
-        if word is "interface" | "class" | "enum" && (j == floor || !property_after(s.at(j - 1))) { return j }
-        if s.tokens[j].tag != IDENT && !(word is "." | "<" | "," | "(") { break }
-    }
+fn Parser.settled(p: Parser, statements: Vec<u64>, from: u64) -> u64 {
+    let i = from
+    while i < statements.len() && p.loose_await(statements[i]) { i += 1 }
     i
 }
 
-fn Structure.params(s: Structure, open: u64) -> bool {
-    if s.at(open) != "(" { return false }
-    if open > 0 && s.at(open - 1) is "if" | "for" | "while" | "switch" | "with" { return false }
-    let after: view str = s.at(s.pair[open] + 1)
-    if after is "=>" | "{" { return true }
-    if after != ":" { return false }
-    open == 0 || s.at(open - 1) == "async" || s.tokens[open - 1].tag != IDENT || (open >= 2 && s.at(open - 2) is "function" | "async" | "{" | "," | ";" | "}" | "static")
-}
-
-fn Structure.type_position(s: Structure, i: u64, parent: u64, inside: ListKind, prev: str) -> bool {
-    if prev == ":" {
-        if s.params(parent) || inside is .Members | .Mapped { return true }
-        if i >= 3 && s.at(i - 3) is "const" | "let" | "var" { return true }
-        return i >= 2 && s.at(i - 2) == ")" && s.params(s.pair[i - 2])
-    }
-    let j = if prev == "(" && i >= 2 { i - 1 } else { i }
-    if j >= 3 && s.at(j - 1) == "=" {
-        let name = if s.at(j - 2) == ">" { s.pair[j - 2] } else { j - 1 }
-        return name >= 2 && s.at(name - 2) == "type"
-    }
-    (j > 0 && s.at(j - 1) is "readonly" | "as" | "satisfies" | "extends" | "|" | "&") || s.at(parent) == "<"
-}
-
-fn Structure.shape(s: Structure, i: u64, parent: u64) -> ListKind {
-    let brace = s.at(i) == "{"
-    let inside = if parent == s.tokens.len() { ListKind.Statements } else { s.kinds[parent] }
-    let floor = if parent == s.tokens.len() { 0u64 } else { parent + 1 }
-    let prev: view str = if i == 0 { "" } else { s.at(i - 1) }
-    let after: view str = s.at(s.pair[i] + 1)
-    // In ns.Base the last name is a property, even when spelled like
-    // a keyword. Only a declaration header can claim the following block.
-    if brace && s.tokens[i].newline && i >= 2 && property_after(s.at(i - 2)) {
-        return if s.header(i, floor) == i { .Statements } else { .Members }
-    }
-    if prev is "const" | "var" | "let" | "import" | "export" || after == "from" || (prev == "type" && i > 1 && s.at(i - 2) is "import" | "export") { return .Pattern }
-    if inside is .Pattern && prev is "{" | "[" | "," | ":" { return .Pattern }
-    let params = s.params(parent)
-    if prev is "(" | "," && params { return .Pattern }
-    if brace && prev is "return" | "yield" && s.tokens[i].newline { return .Statements }
-    if brace && prev == "of" && s.tokens[i].newline && inside is .Statements { return .Statements }
-    if prev == ":" && brace {
-        if inside is .Cases { return .Statements }
-        if inside is .Statements && i >= 2 && s.tokens[i - 2].tag == IDENT &&
-            (i - 2 == floor || (i >= 3 && s.at(i - 3) is ";" | "}" | ":" | ")" | "else" | "do") || s.tokens[i - 2].newline && s.asi(i - 2, false)) {
-            return .Statements
-        }
-    }
-    if brace && prev == ")" {
-        let paren = s.pair[i - 1]
-        if !(inside is .Members | .Properties) && paren > 0 && s.at(paren - 1) == "switch" && (paren == 1 || !property_after(s.at(paren - 2))) { return .Cases }
-        return .Statements
-    }
-    if s.type_position(i, parent, inside, prev) {
-        if s.at(i + 1) == "[" && s.at(i + 3) == "in" { return .Mapped }
-        return if brace { .Members } else { .Other }
-    }
-    if inside is .Expression && prev == "{" || (i > 0 && s.tokens[i - 1].tag == TEMPLATE) {
-        return if brace { .Properties } else { .Elements }
-    }
-    if !brace {
-        if inside is .Properties | .Mapped && prev is "{" | "," { return .Other }
-        if prev == "!" && i >= 2 && (s.at(i - 2) is ")" | "]" || s.tokens[i - 2].tag == IDENT) { return .Other }
-        if prev is "=>" | ";" | "" || (prev == ")" && after == "=") || (prev == "{" && inside is .Statements) { return .Elements }
-    }
-    // After expression operators, braces introduce object keys, not a new scope.
-    let operator = binary_word(prev) && !(prev == ">" && s.pair[i - 1] < i - 1)
-    if operator || prev is "(" | "[" | "," | ":" | "return" | "yield" | "throw" | "..." | "default"
-        | "typeof" | "void" | "delete" | "await" | "!" | "~" | "of" {
-        return if brace { .Properties } else { .Elements }
-    }
-    if !brace { return .Other }
-    if prev is "=>" | "else" | "try" | "catch" | "finally" | "do" | "{" | ";" | "" { return .Statements }
-    match s.at(s.header(i, floor)) {
-        "class" | "interface" => .Members,
-        "enum" => .Properties,
-        _ => .Statements,
-    }
-}
-
-fn Structure.mark(mut s: Structure) {
-    let stack: Vec<u64> = []
-    for i in 0..s.tokens.len() {
-        while !stack.is_empty() && i >= s.pair[stack[stack.len() - 1]] { let _ = stack.try_pop() }
-        let parent = if stack.is_empty() { s.tokens.len() } else { stack[stack.len() - 1] }
-        if parent < s.tokens.len() && s.kinds[parent] is .Cases && s.at(i) is "case" | "default" {
-            s.kinds[i] = .Branch
-        }
-        if s.pair[i] <= i { continue }
-        if s.kinds[i] is .Other && s.at(i) is "{" | "[" {
-            s.kinds[i] = s.shape(i, parent)
-        }
-        stack.push(i)
-    }
-}
-
-fn Structure.breaks(s: Structure, start: u64, end: u64) -> bool {
-    if s.at(start) == "import" { return !(s.at(start + 1) is "(" | ".") }
-    if s.at(start) != "export" { return false }
-    let p = if s.at(start + 1) == "type" { start + 2 } else { start + 1 }
-    if s.at(p) is "*" | "import" { return true }
-    p < end && s.at(p) == "{" && s.at(s.pair[p] + 1) == "from"
-}
-
-// A line break separates statements only where the previous expression may
-// end and the next token can't continue it (calls and indexing included).
-fn Structure.asi(s: Structure, i: u64, members: bool) -> bool {
-    let prev: view str = s.at(i - 1)
-    let word: view str = s.at(i)
-    if prev is "return" | "break" | "continue" | "yield" { return true }
-    if word is "else" | "catch" | "finally" | "as" | "satisfies" | "extends" | "implements" | "instanceof" | "in" | "from" { return false }
-    if s.tokens[i].tag == PUNCT && !(word is "{" | "!" | "~" | "++" | "--" | "@") && !(members && word is "[" | "(") { return false }
-    if s.tokens[i].tag == TEMPLATE { return false }
-    if prev is "const" | "let" | "var" | "if" | "else" | "for" | "while" | "do" | "try" | "catch" | "finally" | "throw" | "new" | "function" | "class" | "interface" | "extends" | "implements" | "import" | "export" | "default" | "await" | "typeof" | "void" | "delete" | "instanceof" | "in" | "as" | "satisfies" | "from" { return false }
-    if prev == ")" {
-        let open = s.pair[i - 1]
-        if word == "{" || (open > 0 && s.at(open - 1) is "if" | "for" | "while" | "with" | "switch" | "catch") { return false }
-    }
-    if word == "{" && prev is "}" | "]" | ">" { return false }
-    ends_value(s.text, s.tokens, i - 1) || (prev == ">" && s.pair[i - 1] < i - 1)
-}
-
-@derive(Copy)
-enum Tail { Else, While }
-
-// An else belongs to the closest unmatched if inside this statement.
-// Consume nested control headers iteratively so a loop's scope ends with
-// its body even when the surrounding if has another branch.
-fn Structure.statement(s: Structure, first: u64, stop: u64, members: bool) -> u64 {
-    if members { return s.simple_statement(first, stop, true) }
-    let i = first
-    let pending: Vec<Tail> = []
-    while i < stop {
-        let word: view str = s.at(i)
-        if s.tokens[i].tag == IDENT && i + 1 < stop && s.at(i + 1) == ":" {
-            i += 2
-            continue
-        }
-        if word is "if" | "for" | "while" | "with" {
-            let open = if word == "for" && s.at(i + 1) == "await" { i + 2 } else { i + 1 }
-            if open < stop && s.at(open) == "(" && s.pair[open] > open {
-                if word == "if" { pending.push(.Else) }
-                i = s.next(open)
-                continue
-            }
-        }
-        if word == "do" {
-            pending.push(.While)
+fn Parser.reread_await(mut p: Parser) {
+    let statements = p.stack.clone()
+    p.stack.truncate(0)
+    let i = 0u64
+    while i < statements.len() {
+        let id = statements[i]
+        if !p.loose_await(id) {
+            p.stack.push(id)
             i += 1
             continue
         }
-        i = s.simple_statement(i, stop, false)
-        while i < stop {
-            let .Some(tail) = pending.try_pop() else { return i }
-            if tail is .Else {
-                if s.at(i) != "else" { continue }
-                i += 1
-                break
-            }
-            if s.at(i) != "while" || i + 1 >= stop || s.at(i + 1) != "(" { return i }
-            i = s.next(i + 1)
-            if i < stop && s.at(i) == ";" { i += 1 }
+        i = p.settled(statements, i)
+        p.context.awaits = true
+        let from = p.nodes[id].pos
+        p.set(lex(p.text, from, p.jsx), from)
+        while p.kind != .End {
+            let at = p.full
+            let _ = p.element(.Source)
+            if at == p.full { p.next() }
+            if i == statements.len() { continue }
+            // Stop once the new statements line up with one that needs no rereading.
+            let end = p.nodes[p.top()].end
+            let next = p.nodes[statements[i]].pos
+            if end == next { break }
+            if end > next { i = p.settled(statements, i + 1) }
         }
+        // Broken code can be reread to the end, which leaves no statement to keep.
+        if p.kind == .End { i = statements.len() }
+        p.context.awaits = false
     }
-    i
 }
 
-fn Structure.simple_statement(s: Structure, first: u64, stop: u64, members: bool) -> u64 {
-    let head = first
-    while head < stop && s.at(head) is "export" | "declare" | "abstract" | "async" | "default" { head += 1 }
-    let word: view str = s.at(head)
-    let block = word is "function" | "class" | "interface" | "namespace" | "module" | "enum" | "try" | "if" | "switch" | "for" | "while" | "with" | "do" | "{"
-    let i = first
-    let field = false
-    while i < stop {
-        let part: view str = s.at(i)
-        if i > first && s.tokens[i].newline && s.asi(i, members) && !(block && part == "{") { return i }
-        if part == "=" { field = true }
-        let next = s.next(i)
-        let more: view str = s.at(next)
-        if !members && more == "else" && !property_after(part) { return next }
-        let joined = more is "catch" | "finally"
-        if part == ";" || (members && part == ",") {
-            if !joined { return next }
-        }
-        if part == "{" && !joined && (block || (members && !field)) {
-            if s.kinds[i] is .Statements | .Cases || (s.kinds[i] is .Members | .Properties && word is "class" | "interface" | "enum") { return next }
-        }
-        i = next
+// The root is the last node and is nobody's child.
+priv fn parse(text: str, jsx: bool, script: bool) -> Parser {
+    let empty = Node { kind: .Other, pos: 0, end: 0 }
+    let p = Parser {
+        text: text.clone(), jsx, script, kind: .End, start: 0, end: 0, newline: false, full: 0,
+        nodes: [empty], stack: [], lists: [], context: Context {}, not_arrow: Set.new()
     }
-    stop
+    p.next()
+    p.list(.Source)
+    if p.await_name && p.is_module() { p.reread_await() }
+    p.full = text.len()
+    p.close(Mark { pos: 0, base: 0 }, .SourceFile)
+    p
 }
 
-fn Structure.items(s: Structure, start: u64, stop: u64, kind: ListKind, mut lists: Vec<Vec<Item>>) {
-    let group: Vec<Item> = []
-    let i = start
-    while i < stop {
-        let first = i
-        if kind is .Properties | .Elements {
-            while i < stop && s.at(i) != "," {
-                // A synthetic object around a draft must not join separate
-                // statements into one long, apparently comparable property.
-                if kind is .Properties {
-                    if s.at(i) == ";" { return }
-                    if i > first && s.tokens[i].newline && s.asi(i, false) &&
-                        !(i == first + 1 && s.at(first) is "get" | "set" && s.at(i + 1) == "(") &&
-                        !(s.at(i) == "{" && s.kinds[i] is .Statements | .Members) { return }
-                }
-                i = s.next(i)
-            }
-            group.push(Item { start: first, end: i })
-            if i < stop { i += 1 }
+// Parents come before their children, and siblings in source order.
+fn Parser.order(p: Parser) -> Vec<u64> {
+    let root = p.top()
+    let order: Vec<u64> = Vec.with_capacity(p.nodes.len())
+    let id = root
+    while true {
+        order.push(id)
+        if p.nodes[id].child != 0 {
+            id = p.nodes[id].child
             continue
         }
-        if kind is .Children {
-            // Single-line whitespace is an item with no tokens. Multiline
-            // whitespace is JSX trivia, and leading space belongs to JSX text.
-            if s.tokens[i].tag != JSX_TEXT && !s.tokens[i].newline && s.tokens[i].start > s.tokens[i - 1].end {
-                group.push(Item { start: i, end: i })
-            }
-            i = s.next(i)
-        } else {
-            i = s.statement(first, stop, kind is .Members)
-            if kind is .Statements && s.breaks(first, i) {
-                if !group.is_empty() {
-                    lists.push(move group)
-                    group = []
-                }
-                continue
-            }
-        }
-        group.push(Item { start: first, end: i })
+        while id != root && p.nodes[id].next == 0 { id = p.nodes[id].parent }
+        if id == root { break }
+        id = p.nodes[id].next
     }
-    if kind is .Children && stop > 0 && !s.tokens[stop].newline && s.tokens[stop].start > s.tokens[stop - 1].end {
-        group.push(Item { start: stop, end: stop })
-    }
-    if !group.is_empty() { lists.push(move group) }
+    order
 }
 
-fn Structure.lists(s: Structure) -> Vec<Vec<Item>> {
-    let lists: Vec<Vec<Item>> = []
-    s.items(0, s.tokens.len(), .Statements, mut lists)
-    for i in 0..s.tokens.len() {
-        let kind = s.kinds[i]
-        if kind is .Other | .Pattern | .Expression | .Mapped | .Cases { continue }
-        let stop = s.pair[i]
-        if kind is .Children {
-            let tag = i + 1
-            while tag < stop && s.at(tag) != ">" { tag = s.next(tag) }
-            if tag < stop { s.items(tag + 1, s.pair[tag], kind, mut lists) }
-        } else if kind is .Branch {
-            let j = i + 1
-            let ternaries = 0u64
-            while j < s.tokens.len() {
-                if s.at(j) == "?" { ternaries += 1 }
-                if s.at(j) == ":" {
-                    if ternaries == 0 { break }
-                    ternaries -= 1
-                }
-                j = s.next(j)
+struct Reading { tokens: Vec<Token>, norms: Vec<Norm>, ranges: Vec<Item> }
+
+fn Reading.token(mut r: Reading, p: Parser, b: Bindings, assumed: Set<str>, leaf: Node) {
+    let raw: view str = p.text[leaf.start..leaf.end]
+    let kind = leaf.kind
+    if raw.is_empty() || kind is .JsxSpace | .End { return }
+    let owner = p.nodes[leaf.parent].kind
+    let quoted = kind is .Str | .Template | .TemplateHead | .TemplateMiddle | .TemplateTail
+    let named = kind is .Name | .PrivateName
+    let local = false
+    let fixed = if quoted && owner != .JsxAttribute { r"$str" } else if kind == .Number { r"$num" } else if kind == .Regex { r"$re" }
+        else if kind == .Name && !p.is_fixed(leaf) {
+            let name = identifier_name(raw)
+            local = b.is_local(assumed, name, leaf)
+            if local { name } else { raw.to_owned() }
+        } else { raw.to_owned() }
+    let joined = owner is .Binary | .Conditional
+    // A table of keys and values has nothing to run, so it can't be a copy of code.
+    let code = !(owner == .PropertyAssignment && leaf.role == .Name) &&
+        (named || joined || owner == .ArrowFunction || (is_word(kind) && !(kind is .True | .False | .Null)))
+    let content = quoted || named || kind is .JsxText | .Number | .Regex
+    r.tokens.push(Token {
+        start: leaf.start, end: leaf.end, operation: joined || owner == .IfStatement,
+        kind: if local { LOCAL } else if content { CONTENT } else { SYNTAX }
+    })
+    r.norms.push(Norm { fixed: move fixed, local, code })
+}
+
+// Punctuation and keywords aren't nodes, so read them from the text between a node's children.
+fn Reading.between(mut r: Reading, p: Parser, b: Bindings, assumed: Set<str>, parent: u64, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let t = lex(p.text, at, false)
+        if t.end <= to { r.token(p, b, assumed, Node { kind: t.kind, pos: at, end: t.end, start: t.start, parent }) }
+        if t.end <= at { return }
+        at = t.end
+    }
+}
+
+fn read(p: Parser, b: Bindings, assumed: Set<str>) -> Reading {
+    let r = Reading { tokens: [], norms: [], ranges: Vec.filled(p.nodes.len(), Item { start: 0, end: 0 }) }
+    let root = p.top()
+    let id = root
+    while true {
+        let n = p.nodes[id]
+        r.ranges[id].start = r.tokens.len()
+        if n.kind < .Other { r.token(p, b, assumed, n) }
+        else if !(n.kind is .JsDoc | .JsDocOptional | .JsDocFunction) {
+            if n.child != 0 {
+                r.between(p, b, assumed, id, n.pos, p.nodes[n.child].pos)
+                id = n.child
+                continue
             }
-            let first = j + 1
-            j = first
-            while j < s.tokens.len() && !(s.at(j) is "case" | "default" | "}") { j = s.next(j) }
-            s.items(first, j, .Statements, mut lists)
-        } else {
-            let pos = lists.len()
-            s.items(i + 1, stop, kind, mut lists)
-            // Class and interface members precede lists in their type parameters.
-            if kind is .Members && pos < lists.len() {
-                let owner = s.header(i, 0)
-                while pos > 0 && lists[pos - 1][0].start > owner && lists[pos - 1][0].start < i {
-                    lists.swap(pos - 1, pos)
-                    pos -= 1
-                }
-            }
+            r.between(p, b, assumed, id, n.pos, n.end)
         }
+        while true {
+            r.ranges[id].end = r.tokens.len()
+            if id == root { return r }
+            let done = p.nodes[id]
+            let to = if done.next == 0 { p.nodes[done.parent].end } else { p.nodes[done.next].pos }
+            r.between(p, b, assumed, done.parent, done.end, to)
+            if done.next != 0 {
+                id = done.next
+                break
+            }
+            id = done.parent
+        }
+    }
+    r
+}
+
+fn Parser.lists_of(p: Parser, order: Vec<u64>, ranges: Vec<Item>) -> Vec<Vec<Item>> {
+    let lists: Vec<Vec<Item>> = []
+    for id in order {
+        let kind = p.nodes[id].kind
+        let markup = kind is .JsxElement | .JsxFragment
+        if !markup && !(kind is .SourceFile | .Block | .ModuleBlock | .CaseClause | .ClassDeclaration | .ClassExpression | .InterfaceDeclaration
+            | .TypeLiteral | .EnumDeclaration | .ObjectLiteral | .ArrayLiteral) { continue }
+        let group: Vec<Item> = []
+        let child = p.nodes[id].child
+        while child != 0 {
+            let n = p.nodes[child]
+            // Imports aren't code to share, so statements on either side of one aren't adjacent.
+            if n.kind is .ImportDeclaration | .ImportEquals | .ExportFrom {
+                if !group.is_empty() { lists.push(std.mem.take(mut group)) }
+            } else if if markup { !(n.kind is .JsxSpace | .JsxOpening | .JsxOpeningFragment | .JsxClosing) } else { n.role == .Item } {
+                group.push(ranges[child])
+            }
+            child = n.next
+        }
+        if !group.is_empty() { lists.push(move group) }
     }
     lists
 }
@@ -387,21 +244,18 @@ fn make_windows(lists: Vec<Vec<Item>>, norms: Vec<Norm>) -> Vec<Occ> {
 }
 
 fn scan_file(move source: Source, assumed: Set<str>) -> Scan {
-    let language = if source.path.ends_with(".tsx") { Language.Tsx }
-        else if source.path.ends_with(".ts") || source.path.ends_with(".mts") || source.path.ends_with(".cts") { Language.TypeScript }
-        else { Language.JavaScript }
-    let result = Scan { path: source.path, text: "", lines: [0], tokens: [], windows: [], locals: [], top: [] }
+    let typed = source.path.ends_with(".ts") || source.path.ends_with(".mts") || source.path.ends_with(".cts")
+    let p = parse(source.text, !typed, !typed && !source.path.ends_with(".tsx"))
+    let order = p.order()
+    let b = p.bindings(order)
+    let r = read(p, b, assumed)
+    let result = Scan { path: source.path, text: "", lines: [0], tokens: r.tokens, windows: [], locals: [], top: [] }
+    result.windows = make_windows(p.lists_of(order, r.ranges), r.norms)
+    for name in b.scopes.keys_view() { result.locals.push(name.clone()) }
+    for name in b.top.items_view() { result.top.push(name.clone()) }
     for i in 0..source.text.len() {
         if source.text.byte(i) == '\n' { result.lines.push(i + 1) }
     }
-    let tokens = lex(source.text, language)
-    let pair = jumps_of(source.text, tokens, language)
-    let kinds = Vec.filled(tokens.len(), ListKind.Other)
-    let structure = Structure { text: source.text, tokens, pair, kinds }
-    if !(language is .TypeScript) { structure.jsx() }
-    structure.mark()
-    let norms = classify(structure, assumed, mut result)
-    result.windows = make_windows(structure.lists(), norms)
-    result.text = structure.text
+    result.text = source.text
     result
 }

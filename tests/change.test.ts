@@ -94,6 +94,11 @@ for (const declaration of [
   `type Client = { ping(): Promise<string>\n${signature} }`,
   'function View() { log(); <Span>(note): a backtick `</Span>; }',
   'const View = () => { function f() {}\n/foo`bar/.test(s); }',
+  `type Client = Promise<() => { ${signature} }>`,
+  'const views = [{ render: () => { <Span>(note): a backtick `</Span>; } }];',
+  'const out = items.map((item): JSX.Element => { <Span>(note): `code</Span>; return <div />; });',
+  "const el = <p>Open → the {count} item's `page`</p>;",
+  "const el = ready ? <Empty /> : <ns.Box {...rest} a:b='`'>{/* don't */}<>it's</></ns.Box>;",
   'const View = () => { log(); <Span>(note): a backtick `</Span>; }',
   'const view = { render: () => { <Span>(note): a backtick `</Span>; } };',
   `type Fn = (x: string) => { ${signature} };`,
@@ -110,6 +115,8 @@ for (const expr of ['<Box>{function () {} / rates.fuel / 2}</Box>', '`price: ${\
   const template = expr.startsWith('`');
   copy('division in ' + expr, view, view.replace('rates.fuel', 'rates.currency'), template ? 8 : 0, template ? 'loosely_similar' : 'none', 'tsx');
 }
+const grouped = source.replace('const positive', 'const label = <Box>{(flag ?\n value : {} / rates.fuel / 2)}</Box>;\n  const positive');
+copy('division in a conditional', grouped, grouped.replace('rates.fuel', 'rates.currency'), 8, 'loosely_similar', 'tsx');
 const lines = (make: (i: number) => string) => Array.from({ length: 5 }, (_, i) => make(i)).join('\n');
 const call = (i: number) => `process${i}(input.name, input.first, input.last, input.type)`;
 const props = lines(i => `item${i}: ${call(i)},`);
@@ -127,13 +134,21 @@ const elements = lines(i => call(i) + ',');
 const sums = lines(i => `input.a${i} + input.b${i} + input.c${i} + input.d${i},`);
 copy('arithmetic between comparisons', `const p = [a < b,\n${sums}\nc > (limit + 1)];`, `const q = [\n${sums}\n];`, 5);
 copy('array comparisons', `const p = [a < b,\n${elements}\nc > (limit + 1)];`, `const q = [\n${elements}\n];`, 5);
-for (const op of ['<=', '>=', '^', '+=']) {
+for (const op of ['<=', '>=', '^', '+=', '=']) {
   const values = lines(i => `input.a${i}.x.y ${op} input.b${i}.z.w,`);
   copy('array with ' + op, `const p = [a < b,\n${values}\nc > (limit + 1)];`, `const q = [\n${values}\n];`, 5);
 }
 const fields = lines(i => `input.entries.behavior.number${i}.record.current.value.checked,`);
 copy('JS left shift', `const p = [a < b,\n${fields}\nc << d, e > (limit + 1)];`, `const q = [\n${fields}\n];`, 5, 'identical', 'js');
 copy('JS shift', `const p = [a < b, c < d,\n${fields}\ne >> (bits + 1)];`, `const q = [\n${fields}\n];`, 5, 'identical', 'js');
+for (const bits of ['.5', '1', 'bits']) {
+  copy('shift by ' + bits, `const p = [a < b, c < d,\n${fields}\ne >> ${bits}];`, `const q = [\n${fields}\n];`, 5);
+}
+const bounds = `{\na: input.first < 10,\nb: input.second >= 20,\n${props}\n}`;
+for (const [name, holder] of [['array', `const base = [${bounds}];`], ['object', `const base = { nested: ${bounds} };`],
+  ['conditional', `const base = ready ? ${bounds} : { a: 1 };`], ['constant', `const base = ${bounds};`]] as const) {
+  copy('comparisons in ' + name, holder, `render(${bounds});`, 7);
+}
 const calls = lines(call);
 for (const end of ['`hello`', '0', '"ok"', 'limit()', 'values[0]']) {
   copy(`line ending ${end}`, `const low = x < ${end}\n${calls}\nconst high = z > (limit + tolerance)`, calls, 5);
@@ -160,6 +175,8 @@ for (const prefix of ['type Item = Base & { id: string }', 'type Item = { x: num
   'type Item<T> = T extends string ? { a: T } : { b: number }', 'let item: { id: string }', 'first: second: {}',
   'function f(): api.interface { return val; }', 'class Child extends ns.class {}', 'function f(): { a: string } | null { return null; }', 'function f(): { a: string }[] { return []; }',
   'function f(): -1 | 0 | 1 { return 0; }', 'function f<T>(): T extends string ? 1 : 0 { throw 0; }',
+  'module Example {}', 'class Child extends mix(a < b) {}', 'let a = 1, b: { id: string }', 'switch (key) { case 1: {} }',
+  'if (a < b) {}', 'class Box { static {} }', 'export default class {}', 'for await (const { a = {} } of rows) {}', 'try {} catch {}',
   'type Box = Array<string>\nfunction noop() {}', 'const items = raw as Array<string>\nfunction noop() {}']) {
   beforeTwin(prefix, prefix + '\n/foo`bar/.test(s)');
 }
@@ -175,7 +192,11 @@ const annotated = `class Box {
   }
 }`;
 copy('field assignment', annotated, annotated.replace('>=', '> ='), 7);
-for (const type of ['Check <T, number> extends T ? string : never', 'Type <abstract\nnew (data: Entry, format: Descriptor) => Result>']) {
+const union = annotated.replace('Array<string>', 'undefined | Array<string>');
+copy('union field assignment', union, union.replace('>=', '> ='), 7);
+for (const type of ['Check <T, number> extends T ? { code: string } : never', 'Check <T, number> & Extra',
+  'T extends string ? { a: T } : { b: number }', 'T extends { id: string } ? string : number', 'T extends string ? (x: T) => void : number',
+  'T extends string ? -1 : 0', 'T extends string ?\n  string :\n  number', 'Check <T, number> extends T ? string : never', 'Type <abstract\nnew (data: Entry, format: Descriptor) => Result>']) {
   const typed = source.replace('total(rows:', `total<T>(arg: ${type}, rows:`);
   copy(type, typed, typed.replace(' <', '<').replace('\nnew', ' new').replaceAll('rows', 'entries'), typed.split('\n').length - 1, 'nearly_identical');
 }
@@ -216,6 +237,12 @@ copy('label after do', 'do outer: ' + block + ' while (flag);', 'function f() ' 
 for (const access of ['obj.switch()', 'obj.class', 'obj.interface', 'obj.enum', 'obj?.class', 'obj.const', 'obj.default', 'obj.let', 'obj.extends']) {
   copy(access, access + '\n' + block, 'function f() ' + block, 6);
 }
+copy('statement after a keyword property', 'obj.switch()\n' + calls, calls, 5);
+copy('regex in a case', 'switch (key) { case 1: {}\n/foo`bar/.test(s); }\n' + source, twin, 6, 'nearly_identical');
+for (const broken of ['  }\n});', 'const p = {\n  a: [1, (2,\n};', '<<<<<<< HEAD', '@dec\nawait! 1']) {
+  beforeTwin('unfinished ' + broken, broken);
+}
+copy('statements read twice', 'import a from "a";\nawait@ a();\n' + source, 'export {};', 0, 'none');
 
 test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {
   const root = mkdtempSync(join(tmpdir(), 'nicoslop-parser-'));

@@ -1,0 +1,520 @@
+namespace nicoslop
+
+fn Parser.starts_binding(p: Parser) -> bool { p.kind is .OpenBrace | .OpenBracket | .PrivateName || is_binding(p.kind) }
+
+fn Parser.starts_parameter(mut p: Parser, jsdoc: bool) -> bool {
+    p.kind is .Dots | .At || p.starts_binding() || is_modifier(p.kind) || p.starts_type(!jsdoc)
+}
+
+fn Parser.starts_type(mut p: Parser, parameter: bool) -> bool {
+    match p.kind {
+        .Void | .Null | .This | .Typeof | .True | .False | .New | .Import | .OpenBrace | .OpenBracket | .Less | .Bar | .Amp
+            | .Str | .Number | .Star | .Question | .Bang | .Dots | .Template | .TemplateHead => true,
+        .Function => !parameter,
+        .Minus => !parameter && p.peek().kind == .Number,
+        .OpenParen => !parameter && (p.look { q => q.next(); q.kind == .CloseParen || q.starts_parameter(false) || q.starts_type(false) }),
+        _ => p.is_name(p.kind),
+    }
+}
+
+// After an opening parenthesis: true when only a function type can follow.
+fn starts_parameters(mut p: Parser) -> bool {
+    p.next()
+    if p.kind is .CloseParen | .Dots { return true }
+    if is_modifier(p.kind) { let _ = p.modifiers(.TypeMember) }
+    if p.is_name(p.kind) || p.kind == .This { p.next() }
+    else if p.kind is .OpenBracket | .OpenBrace {
+        let errors = p.errors
+        p.binding()
+        if p.errors != errors { return false }
+    } else { return false }
+    p.kind is .Colon | .Comma | .Question | .Equals || (p.kind == .CloseParen && p.peek().kind == .Arrow)
+}
+
+fn Parser.starts_function_type(mut p: Parser) -> bool {
+    p.kind is .Less | .New || (p.kind == .OpenParen && p.look(starts_parameters)) || (p.kind == .Abstract && p.peek().kind == .New)
+}
+
+fn Parser.any_type(mut p: Parser) {
+    let saved = p.context
+    p.context.yields = false
+    p.context.awaits = false
+    if p.starts_function_type() { p.function_type() }
+    else {
+        let m = p.mark()
+        p.union_type(.Bar)
+        if !p.context.no_conditional && !p.newline && p.take(.Extends) {
+            p.context.no_conditional = true
+            p.any_type()
+            p.context.no_conditional = false
+            p.need(.Question)
+            p.any_type()
+            p.need(.Colon)
+            p.any_type()
+            p.close(m, .Other)
+        }
+    }
+    p.context = saved
+}
+
+fn Parser.annotation(mut p: Parser) -> bool {
+    let typed = p.take(.Colon)
+    if typed { p.any_type() }
+    typed
+}
+
+fn Parser.function_type(mut p: Parser) {
+    let m = p.mark()
+    let _ = p.take_leaf(.Abstract)
+    let _ = p.take(.New)
+    p.type_parameters()
+    let parameters = p.parameters(.Parameters, Flow {})
+    p.need(.Arrow)
+    p.return_type()
+    p.close_function(m, .FunctionType, parameters)
+}
+
+// Unions hold intersections, and both may start with their operator.
+fn Parser.union_type(mut p: Parser, operator: Kind) {
+    let m = p.mark()
+    let leading = p.take(operator)
+    let more = leading
+    while true {
+        if more && p.starts_function_type() {
+            p.error(p.full)
+            p.function_type()
+        } else if operator == .Bar { p.union_type(.Amp) }
+        else { p.type_operator() }
+        if !p.take(operator) { break }
+        more = true
+    }
+    if more { p.close(m, .Other) }
+}
+
+fn infer_constraint(mut p: Parser) -> bool {
+    if !p.take(.Extends) { return false }
+    let saved = p.context
+    p.context.no_conditional = true
+    p.any_type()
+    p.context = saved
+    p.context.no_conditional || p.kind != .Question
+}
+
+fn Parser.type_operator(mut p: Parser) {
+    let m = p.mark()
+    if p.kind is .Keyof | .Unique | .Readonly {
+        p.next()
+        p.type_operator()
+        p.close(m, .Other)
+    } else if p.take(.Infer) {
+        let inner = p.mark()
+        p.name()
+        p.role(.Name)
+        let _ = p.attempt(infer_constraint)
+        p.close(inner, .TypeParameter)
+        p.close(m, .Other)
+    } else {
+        let saved = p.context
+        p.context.no_conditional = false
+        p.postfix_type(m)
+        p.context = saved
+    }
+}
+
+fn Parser.postfix_type(mut p: Parser, m: Mark) {
+    p.single_type()
+    while !p.newline {
+        match p.kind {
+            .Bang => {
+                p.next()
+                p.close(m, .JsDoc)
+            },
+            .Question => {
+                if (p.look { q => q.next(); q.starts_type(false) }) { return }
+                p.next()
+                p.close(m, .JsDocOptional)
+            },
+            .OpenBracket => {
+                p.next()
+                if p.starts_type(false) { p.any_type() }
+                p.need(.CloseBracket)
+                p.close(m, .Other)
+            },
+            _ => return,
+        }
+    }
+}
+
+fn starts_mapped_type(mut p: Parser) -> bool {
+    p.next()
+    if p.kind is .Plus | .Minus { return p.peek().kind == .Readonly }
+    let _ = p.take(.Readonly)
+    if !p.take(.OpenBracket) || !p.is_name(p.kind) { return false }
+    p.peek().kind == .In
+}
+
+fn Parser.single_type(mut p: Parser) {
+    let m = p.mark()
+    match p.kind {
+        .TypeWord => if p.peek().kind == .Dot { p.type_reference() } else { p.leaf(.TypeWord) },
+        .Void => p.leaf(.Void),
+        // JSDoc spells some types with punctuation: *, ?string, !string and function(number).
+        .Star | .StarEquals => {
+            p.kind = .Star
+            p.end = p.start + 1
+            p.next()
+            p.close(m, .JsDoc)
+        },
+        .Question | .Coalesce => {
+            p.kind = .Question
+            p.end = p.start + 1
+            p.next()
+            if !(p.kind is .Comma | .CloseBrace | .CloseParen | .Greater | .Equals | .Bar) { p.any_type() }
+            p.close(m, .JsDoc)
+        },
+        .Bang => {
+            p.next()
+            p.single_type()
+            p.close(m, .JsDoc)
+        },
+        .Function => if p.peek().kind == .OpenParen {
+            p.next()
+            let parameters = p.parameters(.JsDocParameters, Flow {})
+            if p.take(.Colon) { p.return_type() }
+            p.close_function(m, .JsDocFunction, parameters)
+        } else {
+            p.word()
+            p.close(m, .TypeReference)
+        },
+        .Str | .Number | .Template | .True | .False | .Null => {
+            p.token()
+            p.close(m, .Other)
+        },
+        .Minus => if p.peek().kind == .Number {
+            p.next()
+            p.leaf(.Number)
+            p.close(m, .Other)
+            p.close(m, .Other)
+        } else { p.type_reference() },
+        .This => {
+            p.this_type()
+            if p.kind == .Is && !p.newline {
+                p.next()
+                p.any_type()
+                p.close(m, .Other)
+            }
+        },
+        .Typeof => if p.peek().kind == .Import { p.import_type() } else {
+            p.next()
+            p.entity_name(true)
+            if !p.newline && p.kind == .Less { p.bracketed(.TypeArguments, .Less, .Greater) }
+            p.close(m, .Other)
+        },
+        .OpenBrace => if p.look(starts_mapped_type) { p.mapped_type() } else {
+            p.type_members()
+            p.close(m, .TypeLiteral)
+        },
+        .OpenBracket => {
+            p.bracketed(.Tuple, .OpenBracket, .CloseBracket)
+            p.close(m, .Other)
+        },
+        .OpenParen => {
+            p.next()
+            p.any_type()
+            p.need(.CloseParen)
+            p.close(m, .ParenthesizedType)
+        },
+        .Import => p.import_type(),
+        .Asserts => {
+            let after = p.peek()
+            if after.newline || !is_word(after.kind) { return p.type_reference() }
+            p.leaf(.Asserts)
+            if p.kind == .This { p.this_type() } else { p.name() }
+            if p.take(.Is) { p.any_type() }
+            p.close(m, .Other)
+        },
+        .TemplateHead => p.template(true),
+        _ => p.type_reference(),
+    }
+}
+
+fn Parser.this_type(mut p: Parser) {
+    let m = p.mark()
+    p.next()
+    p.close(m, .Other)
+}
+
+fn Parser.type_reference(mut p: Parser) {
+    let m = p.mark()
+    p.entity_name(true)
+    if !p.newline && p.split_less() { p.bracketed(.TypeArguments, .Less, .Greater) }
+    p.close(m, .TypeReference)
+}
+
+fn Parser.entity_name(mut p: Parser, reserved: bool) {
+    let m = p.mark()
+    if reserved { p.word() } else { p.name() }
+    while p.take(.Dot) {
+        if p.kind == .Less { break }
+        p.after_dot(false)
+        p.close(m, .QualifiedName)
+    }
+}
+
+fn Parser.import_type(mut p: Parser) {
+    let m = p.mark()
+    let _ = p.take(.Typeof)
+    p.need(.Import)
+    p.need(.OpenParen)
+    p.any_type()
+    if p.take(.Comma) {
+        p.need(.OpenBrace)
+        if p.kind is .With | .Assert { p.next() } else { p.error(p.start) }
+        p.need(.Colon)
+        p.import_attributes()
+        let _ = p.take(.Comma)
+        p.need(.CloseBrace)
+    }
+    p.need(.CloseParen)
+    if p.take(.Dot) { p.entity_name(true) }
+    if !p.newline && p.split_less() { p.bracketed(.TypeArguments, .Less, .Greater) }
+    p.close(m, .Other)
+}
+
+fn Parser.mapped_type(mut p: Parser) {
+    let m = p.mark()
+    p.need(.OpenBrace)
+    if p.kind is .Plus | .Minus | .Readonly {
+        let signed = p.kind != .Readonly
+        p.token()
+        if signed { p.need(.Readonly) }
+    }
+    p.need(.OpenBracket)
+    let inner = p.mark()
+    p.word()
+    p.role(.Name)
+    p.need(.In)
+    p.any_type()
+    p.close(inner, .TypeParameter)
+    if p.take(.As) { p.any_type() }
+    p.need(.CloseBracket)
+    if p.kind is .Plus | .Minus | .Question {
+        let signed = p.kind != .Question
+        p.token()
+        if signed { p.need(.Question) }
+    }
+    let _ = p.annotation()
+    p.semicolon()
+    p.list(.TypeMembers)
+    p.need(.CloseBrace)
+    p.close(m, .Other)
+}
+
+fn starts_tuple_name(mut p: Parser) -> bool {
+    let _ = p.take(.Dots)
+    if !is_word(p.kind) { return false }
+    p.next()
+    p.kind == .Colon || (p.kind == .Question && p.peek().kind == .Colon)
+}
+
+fn Parser.tuple_member(mut p: Parser) {
+    let m = p.mark()
+    let named = p.look(starts_tuple_name)
+    if named {
+        let _ = p.take_leaf(.Dots)
+        p.word()
+        let _ = p.take_leaf(.Question)
+        p.need(.Colon)
+    }
+    let inner = p.mark()
+    let rest = p.take(.Dots)
+    p.any_type()
+    if rest { p.close(inner, .Other) }
+    // In a tuple, `string?` is an optional member rather than JSDoc.
+    else if p.top_kind() == .JsDocOptional { p.nodes[p.top()].kind = .Other }
+    if named { p.close(m, .Other) }
+}
+
+fn Parser.type_parameters(mut p: Parser) {
+    if p.kind == .Less { p.bracketed(.TypeParameters, .Less, .Greater) }
+}
+
+fn Parser.type_parameter(mut p: Parser) {
+    let m = p.mark()
+    let _ = p.modifiers(.TypeParameter)
+    p.name()
+    p.role(.Name)
+    if p.take(.Extends) {
+        if p.starts_type(false) || !p.starts_expression() { p.any_type() } else { p.unary() }
+    }
+    if p.take(.Equals) { p.any_type() }
+    p.close(m, .TypeParameter)
+}
+
+// Returns where the parameters start, which is where their scope does.
+fn Parser.parameters(mut p: Parser, list: List, flow: Flow) -> u64 {
+    if !p.expect(.OpenParen) { return p.full }
+    let start = p.full
+    let _ = p.parameter_list(list, flow)
+    p.need(.CloseParen)
+    start
+}
+
+fn Parser.parameter_list(mut p: Parser, list: List, flow: Flow) -> bool {
+    let saved = p.context
+    let outer = p.outer_await
+    p.outer_await = saved.awaits
+    p.context.yields = flow.yields
+    p.context.awaits = flow.awaits
+    let whole = p.delimited(list)
+    p.context = saved
+    p.outer_await = outer
+    whole
+}
+
+fn Parser.parameter(mut p: Parser, tentative: bool) -> bool {
+    let m = p.mark()
+    let saved = p.context
+    p.context.awaits = p.outer_await
+    let modifiers = p.modifiers(.Declaration)
+    p.context = saved
+    if p.kind == .This {
+        p.leaf(.Name)
+        p.role(.Name)
+        let _ = p.annotation()
+    } else {
+        let _ = p.take_leaf(.Dots)
+        if tentative && !(is_binding(p.kind) || p.kind is .OpenBracket | .OpenBrace) { return false }
+        let from = p.full
+        p.binding()
+        if p.full == from && !modifiers.any && is_modifier(p.kind) { p.next() }
+        p.role(.Name)
+        let _ = p.take_leaf(.Question)
+        let _ = p.annotation()
+        let _ = p.initializer()
+    }
+    p.close(m, .Parameter)
+    true
+}
+
+fn Parser.jsdoc_parameter(mut p: Parser) {
+    let m = p.mark()
+    if p.kind is .This | .New {
+        p.word()
+        p.role(.Name)
+        p.need(.Colon)
+    }
+    let inner = p.mark()
+    if p.take(.Module) {
+        while !(p.kind is .CloseBrace | .Comma | .End) { p.next() }
+        p.close(inner, .JsDoc)
+    } else {
+        let rest = p.take(.Dots)
+        p.type_or_predicate()
+        if rest { p.close(inner, .JsDoc) }
+        if p.take(.Equals) { p.close(inner, .JsDoc) }
+    }
+    p.close(m, .Parameter)
+}
+
+fn Parser.return_type(mut p: Parser) {
+    let saved = p.context
+    p.context.no_conditional = false
+    p.type_or_predicate()
+    p.context = saved
+}
+
+fn starts_predicate(mut p: Parser) -> bool {
+    p.name()
+    if p.kind != .Is || p.newline { return false }
+    p.next()
+    true
+}
+
+fn Parser.type_or_predicate(mut p: Parser) {
+    let m = p.mark()
+    let predicate = p.is_name(p.kind) && p.attempt(starts_predicate)
+    p.any_type()
+    if predicate { p.close(m, .Other) }
+}
+
+fn Parser.type_members(mut p: Parser) {
+    if p.expect(.OpenBrace) {
+        p.list(.TypeMembers)
+        p.need(.CloseBrace)
+    }
+}
+
+fn starts_type_member(mut p: Parser) -> bool {
+    if p.kind is .OpenParen | .Less | .Get | .Set { return true }
+    let named = false
+    while is_modifier(p.kind) {
+        named = true
+        p.next()
+    }
+    if p.kind == .OpenBracket { return true }
+    if is_property(p.kind) {
+        named = true
+        p.next()
+    }
+    named && (p.kind is .OpenParen | .Less | .Question | .Colon | .Comma || p.can_end())
+}
+
+fn starts_index_signature(mut p: Parser) -> bool {
+    p.next()
+    if p.kind is .Dots | .CloseBracket { return true }
+    if is_modifier(p.kind) {
+        p.next()
+        if p.is_name(p.kind) { return true }
+    } else if !p.is_name(p.kind) { return false } else { p.next() }
+    if p.kind is .Colon | .Comma { return true }
+    if p.kind != .Question { return false }
+    p.next()
+    p.kind is .Colon | .Comma | .CloseBracket
+}
+
+fn Parser.member_end(mut p: Parser) {
+    if !p.take(.Comma) { p.semicolon() }
+}
+
+// The parameters and return type of a method or signature. Writing => for the colon is a common slip.
+fn Parser.signature(mut p: Parser, m: Mark, kind: Kind) {
+    p.type_parameters()
+    let parameters = p.parameters(.Parameters, Flow {})
+    if p.kind == .Arrow { p.error(p.start) }
+    if p.kind is .Colon | .Arrow {
+        p.next()
+        p.return_type()
+    }
+    p.member_end()
+    p.close_function(m, kind, parameters)
+}
+
+fn Parser.index_signature(mut p: Parser, m: Mark) {
+    let outer = p.outer_await
+    p.outer_await = false
+    p.need(.OpenBracket)
+    let parameters = p.full
+    let _ = p.delimited(.Parameters)
+    p.need(.CloseBracket)
+    p.outer_await = outer
+    let _ = p.annotation()
+    p.member_end()
+    p.close_function(m, .Signature, parameters)
+}
+
+fn Parser.type_member(mut p: Parser) {
+    let m = p.mark()
+    if p.kind == .New && p.peek().kind is .OpenParen | .Less { p.next() }
+    if p.kind is .OpenParen | .Less { return p.signature(m, .Signature) }
+    let _ = p.modifiers(.TypeMember)
+    if p.take_accessor() { return p.accessor(m, true) }
+    if p.kind == .OpenBracket && p.look(starts_index_signature) { return p.index_signature(m) }
+    p.property_name()
+    let _ = p.take_leaf(.Question)
+    if p.kind is .OpenParen | .Less { return p.signature(m, .Method) }
+    let _ = p.annotation()
+    let _ = p.initializer()
+    p.member_end()
+    p.close(m, .Property)
+}

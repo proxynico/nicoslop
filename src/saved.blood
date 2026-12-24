@@ -49,7 +49,7 @@ fn private_cache() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
 }
 
 // Bump when parsing or the saved format changes.
-const SCAN_VERSION: u64 = 13
+const SCAN_VERSION: u64 = 14
 
 fn load_scan(path: str, key: u64) -> Option<Scan> needs { std.sys.Fs } {
     let .Ok(data) = try std.sys.Fs.read(path) else { return .None }

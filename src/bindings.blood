@@ -1,565 +1,84 @@
 namespace nicoslop
 
-// TypeScript resolves escape sequences for local names. Fixed names keep their source spelling.
-fn identifier_name(raw: str) -> str {
-    if !raw.contains("\\") { return raw.clone() }
-    let decoded = ""
-    let i = 0u64
-    while i < raw.len() {
-        let next = raw.find_from("\\", i) ?? raw.len()
-        decoded.push(raw[i..next])
-        if next + 2 >= raw.len() || !(raw.byte(next + 1) is 'u' | 'U') {
-            decoded.push(raw[next..])
-            break
-        }
-        let braces = raw.byte(next + 2) == '{'
-        let first = if braces { next + 3 } else { next + 2 }
-        let last = if braces { raw.find_from("}", first) ?? raw.len() } else { first + 4 }
-        if last > raw.len() || (braces && last == raw.len()) || !raw.is_char_boundary(last) { return raw.clone() }
-        let n = std.num.parse_u64_radix(raw[first..last], 16) ?? 0x110000
-        if n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) { return raw.clone() }
-        decoded.push(std.text.from_scalar(n.to_u32()))
-        i = if braces { last + 1 } else { last }
-    }
-    decoded
-}
-
-// Half-open token range. An empty extent denotes a top-level declaration.
 @derive(Copy)
-struct Extent { start: u64 = 0, end: u64 = 0 }
+struct Extent { pos: u64, end: u64 }
 
-@derive(Copy)
-struct Role {
-    fixed: bool = false, key: bool = false, typed: bool = false, keyword: bool = false,
-    binding: bool = false, initializer: bool = false, operation: bool = false, code: bool = false,
-    body: bool = false, members: bool = false
+// Where each local name can be used. A top-level name is usable everywhere, so it is no local.
+struct Bindings { top: Set<str>, scopes: Map<str, Vec<Extent>> }
+
+fn Parser.named(p: Parser, id: u64, role: Role) -> u64 {
+    let child = p.nodes[id].child
+    while child != 0 && p.nodes[child].role != role { child = p.nodes[child].next }
+    child
 }
 
-struct Bindings {
-    top: Set<str>, scopes: Map<str, Vec<Extent>>, roles: Vec<Role>
+fn is_function(kind: Kind) -> bool {
+    kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .Method | .AccessorDeclaration | .Signature | .FunctionType | .JsDocFunction
 }
 
-fn bind_at(mut b: Bindings, words: Vec<str>, i: u64, scope: Extent) {
-    let name = identifier_name(words[i])
-    b.roles[i].binding = true
-    if scope.end == 0 {
-        let _ = b.top.insert(move name)
-    } else {
-        let _ = b.scopes.update_or_insert(move name, { => [scope] }, { mut ranges => ranges.push(scope) })
+// Parameters are visible from the opening parenthesis: a computed method name runs outside them.
+fn Parser.scope(p: Parser, id: u64) -> Option<Extent> {
+    let n = p.nodes[id]
+    let owner = p.nodes[n.parent]
+    if n.kind == .FunctionExpression { return .Some(Extent { pos: n.pos, end: n.end }) }
+    if n.kind == .TypeParameter {
+        if !is_function(owner.kind) { return .Some(Extent { pos: owner.pos, end: owner.end }) }
+        let first = owner.child
+        while p.nodes[first].kind != .TypeParameter { first = p.nodes[first].next }
+        return .Some(Extent { pos: p.nodes[first].pos, end: owner.end })
     }
-}
-
-fn local_at(b: Bindings, assumed: Set<str>, name: str, i: u64) -> bool {
-    if assumed.contains(name) && !b.top.contains(name) { return true }
-    if b.scopes.get_view(name) is .Some(ranges) {
-        for r in ranges.view_of() {
-            if r.start <= i && i < r.end { return true }
-        }
+    let hoisted = n.kind == .Variable && owner.kind == .VarList
+    let at = n.parent
+    while at != 0 {
+        let scope = p.nodes[at]
+        if is_function(scope.kind) { return .Some(Extent { pos: scope.start, end: scope.end }) }
+        if !hoisted && scope.kind is .Block | .ModuleBlock | .CaseBlock | .CatchClause | .Iteration { return .Some(Extent { pos: scope.pos, end: scope.end }) }
+        at = scope.parent
     }
-    false
+    .None
 }
 
-fn word_before(words: Vec<str>, i: u64) -> view str {
-    if i == 0 { return "" }
-    words[i - 1]
-}
-
-fn property_after(prev: str) -> bool { prev is "." | "?." }
-
-fn modifier_word(s: str) -> bool {
-    s is "private" | "protected" | "public" | "readonly" | "override" | "abstract" | "static" | "accessor" | "declare"
-}
-
-// End of a comma-separated expression, skipping nested argument lists and ternaries.
-fn binding_end(words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, start: u64) -> u64 {
-    let i = start
-    let conditional = 0u64
-    while i < lex.len() {
-        let w: view str = words[i]
-        if jumps[i] < i || w is ";" | "," | ")" | "]" | "}" { break }
-        if w == "?" { conditional += 1 }
-        if w == ":" {
-            if conditional == 0 { break }
-            conditional -= 1
-        }
-        if i > start && lex[i].newline && lex[i].tag == IDENT && !(w is "as" | "satisfies" | "instanceof" | "in") {
-            let prev: view str = words[i - 1]
-            if lex[i - 1].tag != PUNCT || prev is ")" | "]" | "}" || (prev == ">" && jumps[i - 1] < i - 1) { break }
-        }
-        i = jumps[i] + 1
-    }
-    i
-}
-
-fn mark_type(mut b: Bindings, start: u64, end: u64) {
-    for i in start..end { b.roles[i].typed = true }
-}
-
-fn annotation(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, start: u64) -> u64 {
-    let i = start
-    let conditional = 0u64
-    while i < lex.len() {
-        let w: view str = words[i]
-        if jumps[i] < i || w is "=" | "," | ";" | ")" | "]" | "}" { break }
-        if i > start {
-            let prev: view str = words[i - 1]
-            if w == "{" && !(prev is "=>" | "|" | "&" | "is" | "readonly") { break }
-            if w == "(" && !(prev is "readonly" | "typeof" | "import" | "|" | "&") { break }
-            if w == "extends" { conditional += 1 }
-            if w is "?" | ":" {
-                if conditional == 0 { break }
-                if w == ":" { conditional -= 1 }
-            }
-            if w is "||" | "&&" | "??" | "+" | "-" | "!" | "?." { break }
-            if lex[i].newline && lex[i].tag == IDENT && !(prev is "|" | "&" | ".") { break }
-        }
-        i = jumps[i] + 1
-    }
-    mark_type(mut b, start, i)
-    i
-}
-
-// Default values and initializers use an equals sign without a binary operation.
-fn skip_initializer(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, i: u64) -> u64 {
-    if words[i] != "=" { return i }
-    b.roles[i].initializer = true
-    binding_end(words, lex, jumps, i + 1)
-}
-
-// Walk the leaves of a binding pattern. Shorthand object bindings carry the property name too.
-fn binding_pattern(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, start: u64, scope: Extent) -> u64 {
-    if start >= lex.len() { return start }
-    if lex[start].tag == IDENT {
-        bind_at(mut b, words, start, scope)
-        return start + 1
-    }
-    let object = words[start] == "{"
-    if !object && words[start] != "[" { return start }
-    let end = jumps[start]
-    b.roles[start].binding = true
-    let i = start + 1
-    while i < end {
-        if words[i] == "," {
-            i += 1
-            continue
-        }
-        if words[i] == "..." { i += 1 }
-        if i >= end { break }
-        if object {
-            let after = jumps[i] + 1
-            b.roles[i].fixed = true
-            if words[after] == ":" { i = after + 1 }
-        }
-        let next = binding_pattern(mut b, words, lex, jumps, i, scope)
-        if next <= i { break }
-        i = next
-        i = skip_initializer(mut b, words, lex, jumps, i)
-        if words[i] != "," { break }
-    }
-    end + 1
-}
-
-fn bind_list(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, start: u64, end: u64, scope: Extent) {
-    let i = start
-    while i < end {
-        // Decorators precede both the access modifier and the binding itself.
-        while i + 1 < end && words[i] == "@" {
-            i = std.num.max(i + 1, jumps[i + 1]) + 1
-            while i + 1 < end && words[i] == "." { i += 2 }
-            if i < end && words[i] == "<" && jumps[i] > i { i = jumps[i] + 1 }
-            if i < end && words[i] == "(" { i = jumps[i] + 1 }
-        }
-        if i >= end { break }
-        while i + 1 < end && modifier_word(words[i]) && lex[i + 1].tag == IDENT {
-            b.roles[i].keyword = true
-            i += 1
-        }
-        if words[i] == "..." { i += 1 }
-        let next = binding_pattern(mut b, words, lex, jumps, i, scope)
-        if next <= i { break }
-        i = next
-        if words[i] is "?" | "!" { i += 1 }
-        if words[i] == ":" { i = annotation(mut b, words, lex, jumps, i + 1) }
-        i = skip_initializer(mut b, words, lex, jumps, i)
-        if words[i] != "," { break }
-        i += 1
-    }
-}
-
-fn type_parameters(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, opening: u64, end: u64) {
-    let last = jumps[opening]
-    let i = opening + 1
-    while i < last {
-        if words[i] is "const" | "in" | "out" { i += 1 }
-        if i < last && lex[i].tag == IDENT { bind_at(mut b, words, i, Extent { start: opening + 1, end }) }
-        while i < last && words[i] != "," { i = std.num.max(jumps[i], i) + 1 }
-        i += 1
-    }
-}
-
-fn module_names(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, start: u64) {
-    let importing = words[start] == "import"
-    let i = start + 1
-    if words[i] == "type" && !(words[i + 1] is "from" | ",") {
-        b.roles[i].keyword = true
-        i += 1
-    }
-    if importing && i < lex.len() && lex[i].tag == IDENT {
-        bind_at(mut b, words, i, Extent {})
-        i += 1
-        if words[i] == "=" {
-            b.roles[i].initializer = true
-            if words[i + 1] == "require" { b.roles[i + 1].keyword = true }
-        }
-        if words[i] == "," { i += 1 }
-    }
-    if words[i] == "*" { b.roles[i].fixed = true }
-    if words[i] == "*" && words[i + 1] == "as" && i + 2 < lex.len() {
-        b.roles[i + 1].keyword = true
-        if importing { bind_at(mut b, words, i + 2, Extent {}) }
-        i += 3
-    } else if words[i] == "{" {
-        let end = jumps[i]
-        b.roles[i].binding = true
-        for j in i + 1..end {
-            if lex[j].tag != IDENT { continue }
-            b.roles[j].fixed = true
-            if words[j] is "as" | "type" && !(words[j + 1] is "}" | ",") {
-                b.roles[j].keyword = true
-            }
-            if importing && (words[j + 1] == "," || words[j + 1] == "}") { bind_at(mut b, words, j, Extent {}) }
-        }
-        i = end + 1
-    }
-    if words[i] == "from" { b.roles[i].keyword = true }
-}
-
-fn control_head(word: str) -> bool {
-    word is "if" | "switch" | "catch" | "for" | "while" | "with"
-}
-
-fn declaration_position(words: Vec<str>, lex: Vec<Lex>, i: u64) -> bool {
-    if i == 0 { return true }
-    let prev: view str = words[i - 1]
-    prev is "{" | "}" | ";" | "export" | "default" | "declare" || lex[i].newline
-}
-
-fn arrow_list(mut b: Bindings, words: Vec<str>, jumps: Vec<u64>, start: u64) {
-    let i = start + 1
-    b.roles[start].code = true
-    b.roles[jumps[start]].code = true
-    while i < jumps[start] {
-        if words[i] == "," { b.roles[i].code = true }
-        i = std.num.max(i, jumps[i]) + 1
-    }
-}
-
-fn function_end(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, body: u64, arrow: bool) -> u64 {
-    if words[body] == "{" {
-        b.roles[body].body = true
-        return jumps[body] + 1
-    }
-    if arrow { binding_end(words, lex, jumps, body) } else { body }
-}
-
-// Parameter scope begins inside the parentheses, so a computed method name
-// still resolves against its enclosing scope.
-fn mark_function(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, start: u64, scope: Extent) {
-    let close = jumps[start]
-    let after = close + 1
-    let prefix = start
-    if prefix > 0 && words[prefix - 1] == ">" && jumps[prefix - 1] < prefix - 1 { prefix = jumps[prefix - 1] }
-    let name = if prefix > 0 { prefix - 1 } else { lex.len() }
-    let member = name < lex.len() && b.roles[name].fixed
-    if !member && control_head(words[name]) { return }
-    let head = prefix
-    if name < lex.len() && lex[name].tag == IDENT && words[name] != "function" { head = name }
-    if head > 0 && words[head - 1] == "*" { head -= 1 }
-    let function = head > 0 && words[head - 1] == "function"
-    let method = name < lex.len() && (member || lex[name].tag == IDENT || words[name] == "]") && !property_after(word_before(words, name))
-    let signature = b.roles[start].typed || (method && b.roles[name].fixed)
-    if words[after] == ":" {
-        let i = after + 1
-        while i < lex.len() && jumps[i] >= i && !(words[i] is ";" | "," | "=>") {
-            if i > after + 1 && !(words[i - 1] is "|" | "&" | "readonly" | "is") {
-                if words[i] == "{" || (lex[i].newline && lex[i].tag == IDENT) { break }
-            }
-            i = jumps[i] + 1
-        }
-        if words[i] == "=>" && function && words[after + 1] == "(" {
-            i = annotation(mut b, words, lex, jumps, i + 1)
-        }
-        if function || signature || words[i] == "{" || (words[i] == "=>" && (!method || words[name] == "async")) {
-            mark_type(mut b, after + 1, i)
-            after = i
-        }
-    }
-    let arrow = words[after] == "=>"
-    if !arrow && !function && !signature && !(words[after] == "{" && method) { return }
-    if !function && !arrow && words[after] != "{" && (!method || !b.roles[name].fixed) { return }
-    let body = if arrow { after + 1 } else { after }
-    let end = function_end(mut b, words, lex, jumps, body, arrow)
-    if function && name < lex.len() && words[name] != "function" && lex[name].tag == IDENT {
-        let first = if head > 1 && words[head - 2] == "async" { head - 2 } else { head - 1 }
-        let owner = if declaration_position(words, lex, first) { scope } else { Extent { start: first, end } }
-        bind_at(mut b, words, name, owner)
-    } else if !arrow && method {
-        b.roles[name].fixed = true
-        if words[name] == "constructor" { b.roles[name].keyword = true }
-    }
-    if prefix != start { type_parameters(mut b, words, lex, jumps, prefix, end) }
-    bind_list(mut b, words, lex, jumps, start + 1, close, Extent { start: start + 1, end })
-    if arrow && !b.roles[start].typed {
-        if prefix < start { arrow_list(mut b, words, jumps, prefix) }
-        arrow_list(mut b, words, jumps, start)
-        if words[close + 1] == ":" { b.roles[close + 1].code = true }
-        b.roles[after].code = true
-        if end == body + 1 && body < lex.len() { b.roles[body].code = true }
-    }
-}
-
-fn declaration_type(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, i: u64, scope: Extent) {
-    b.roles[i].keyword = true
-    if words[i] != "class" || declaration_position(words, lex, i) || word_before(words, i) == "abstract" {
-        bind_at(mut b, words, i + 1, scope)
-    }
-    let params = i + 2
-    let body = if words[params] == "<" { jumps[params] + 1 } else { params }
-    let end = body
-    if words[i] == "type" && words[body] == "=" {
-        b.roles[body].initializer = true
-        end = binding_end(words, lex, jumps, body + 1)
-        mark_type(mut b, body + 1, end)
-    } else {
-        while body < lex.len() && jumps[body] >= body && words[body] != "{" && words[body] != ";" {
-            mark_type(mut b, body, jumps[body] + 1)
-            body = jumps[body] + 1
-        }
-        if words[body] == "{" {
-            b.roles[body].members = true
-            end = jumps[body] + 1
-            if words[i] == "interface" { mark_type(mut b, body, end) }
-        }
-    }
-    if words[params] == "<" { type_parameters(mut b, words, lex, jumps, params, end) }
-}
-
-fn member_names(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, open: u64) {
-    let end = jumps[open]
-    let members = b.roles[open].members || b.roles[open].typed
-    let i = open + 1
-    while i < end {
-        while i + 1 < end && (modifier_word(words[i]) || words[i] is "get" | "set" | "async") && (lex[i + 1].tag is IDENT | STRING | NUMBER || words[i + 1] is "[" | "*") {
-            b.roles[i].keyword = true
-            i += 1
-        }
-        if words[i] == "*" && i + 1 < end { i += 1 }
-        if members && words[i] == "static" && words[i + 1] == "{" { b.roles[i].keyword = true }
-        if lex[i].tag == IDENT || lex[i].tag == STRING || lex[i].tag == NUMBER {
-            b.roles[i].fixed = true
-            let next = if words[i + 1] is "?" | "!" { i + 2 } else { i + 1 }
-            if words[next] == ":" {
-                if members { let _ = annotation(mut b, words, lex, jumps, next + 1) }
-                else { b.roles[i].key = true }
-            }
-            if words[next] == "=" { b.roles[next].initializer = true }
-        }
-        while i < end && words[i] != "," && words[i] != ";" {
-            i = std.num.max(i, jumps[i]) + 1
-            if members && i < end && (words[i - 1] == "}" || lex[i].newline) { break }
-        }
-        if i < end && (words[i] == "," || words[i] == ";") { i += 1 }
-    }
-}
-
-// Collect declarations before resolving references. A block can shadow an
-// import without changing that name anywhere else in the file.
-fn declarations(mut b: Bindings, words: Vec<str>, s: Structure) {
-    let lex: view Vec<Lex> = s.tokens
-    let jumps: view Vec<u64> = s.pair
-    let kinds: view Vec<ListKind> = s.kinds
-    let blocks: Vec<Extent> = []
-    let functions: Vec<Extent> = []
-    let n = lex.len()
-    for i in 0..n {
-        let w: view str = words[i]
-        let prev: view str = word_before(words, i)
-        let next: view str = words[i + 1]
-        while !blocks.is_empty() && blocks[blocks.len() - 1].end <= i { let _ = blocks.try_pop() }
-        while !functions.is_empty() && functions[functions.len() - 1].end <= i { let _ = functions.try_pop() }
-        let scope = if blocks.is_empty() { Extent {} } else { blocks[blocks.len() - 1] }
-        if w == "[" && b.roles[i].typed && i + 2 < n && lex[i + 1].tag == IDENT && words[i + 2] == "in" {
-            bind_at(mut b, words, i + 1, scope)
-        } else if w == "{" {
-            if !b.roles[i].binding && !b.roles[i].body && (b.roles[i].members || b.roles[i].typed || kinds[i] is .Properties | .Members) {
-                member_names(mut b, words, lex, jumps, i)
-            }
-            let block = Extent { start: i, end: jumps[i] + 1 }
-            blocks.push(block)
-            if b.roles[i].body { functions.push(block) }
-        } else if w == "<" && jumps[i] > i && words[jumps[i]] == ">" && !(next is ">" | "/") && lex[i + 1].tag != JSX_TAG {
-            mark_type(mut b, i, jumps[i] + 1)
-        } else if w == "(" && jumps[i] > i {
-            if i > 0 && !b.roles[i - 1].fixed && (prev == "for" || prev == "catch" || (prev == "await" && i > 1 && words[i - 2] == "for")) {
-                let body = jumps[i] + 1
-                // A nested unbraced loop already ends just past its last token.
-                let stop = if scope.end == 0 { n } else if words[scope.start] == "{" { scope.end - 1 } else { scope.end }
-                let end = s.statement(body, stop, false)
-                let block = Extent { start: i, end }
-                blocks.push(block)
-                if prev == "catch" {
-                    bind_list(mut b, words, lex, jumps, i + 1, jumps[i], block)
-                } else {
-                    let j = i + 1
-                    while j < jumps[i] && words[j] != ";" {
-                        if j > i + 1 && words[j] == "of" && !property_after(words[j - 1]) { b.roles[j].keyword = true }
-                        j = std.num.max(j, jumps[j]) + 1
-                    }
-                }
-            } else { mark_function(mut b, words, lex, jumps, i, scope) }
-        } else if lex[i].tag == IDENT && !property_after(prev) && !b.roles[i].fixed {
-            if next == "=>" && !b.roles[i].typed {
-                let body = i + 2
-                let end = function_end(mut b, words, lex, jumps, body, true)
-                bind_at(mut b, words, i, Extent { start: i, end })
-                b.roles[i + 1].code = true
-                if end == body + 1 && body < n { b.roles[body].code = true }
-            } else if w == "import" || w == "export" {
-                module_names(mut b, words, lex, jumps, i)
-            } else if (w is "class" | "type" | "interface" | "enum") && i + 1 < n && lex[i + 1].tag == IDENT && prev != "import" && !b.roles[i].binding {
-                declaration_type(mut b, words, lex, jumps, i, scope)
-            } else if (w is "const" | "let" | "var" | "using") && !b.roles[i].typed && next != "enum" && (next is "{" | "[" || (i + 1 < n && lex[i + 1].tag == IDENT)) {
-                b.roles[i].keyword = true
-                let owner = if w != "var" { scope } else if functions.is_empty() { Extent {} } else { functions[functions.len() - 1] }
-                bind_list(mut b, words, lex, jumps, i + 1, n, owner)
-            } else if (w is "as" | "satisfies") && !b.roles[i].keyword && !b.roles[i].binding && i > 0 {
-                b.roles[i].keyword = true
-                let _ = annotation(mut b, words, lex, jumps, i + 1)
-            }
+fn Parser.bind(p: Parser, name: u64, scope: Option<Extent>, mut b: Bindings) {
+    let n = p.nodes[name]
+    if n.kind == .Name && n.end > n.start {
+        let word = identifier_name(p.text[n.start..n.end])
+        if scope is .Some(extent) { b.scopes.push_entry(move word, extent) } else { let _ = b.top.insert(move word) }
+    } else if n.kind is .ObjectBinding | .ArrayBinding {
+        let element = n.child
+        while element != 0 {
+            let inner = p.named(element, .Name)
+            if inner != 0 { p.bind(inner, scope, mut b) }
+            element = p.nodes[element].next
         }
     }
 }
 
-fn syntax_word(w: str, prev: str, next: str, role: Role) -> bool {
-    if role.keyword { return true }
-    if (w == "const" && prev == "as") || role.binding || role.fixed || property_after(prev) { return false }
-    match w {
-        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "await" => true,
-        "string" | "number" | "boolean" | "symbol" | "object" | "bigint" | "any" | "never" | "unknown" | "undefined" | "keyof" | "readonly" | "infer" | "is" | "asserts" | "implements" => role.typed,
-        "async" => !(next is ":" | "=" | "." | "," | ";"),
-        "abstract" | "declare" | "namespace" => !(next is "(" | ")" | "." | ":" | ";" | ","),
+fn Parser.bindings(p: Parser, order: Vec<u64>) -> Bindings {
+    let b = Bindings { top: Set.new(), scopes: Map.new() }
+    for id in order {
+        let kind = p.nodes[id].kind
+        let imported = kind is .ImportClause | .NamespaceImport | .ImportSpecifier | .ImportEquals
+        if !imported && !(kind is .Parameter | .Variable | .TypeParameter | .FunctionDeclaration | .FunctionExpression
+            | .ClassDeclaration | .InterfaceDeclaration | .TypeAlias | .EnumDeclaration) { continue }
+        let name = p.named(id, .Name)
+        if name != 0 { p.bind(name, if imported { .None } else { p.scope(id) }, mut b) }
+    }
+    b
+}
+
+fn Bindings.is_local(b: Bindings, assumed: Set<str>, name: str, at: Node) -> bool {
+    if assumed.contains_str(name) && !b.top.contains_str(name) { return true }
+    let .Some(scopes) = b.scopes.get_view_str(name) else { return false }
+    scopes.any { scope => scope.pos <= at.pos && at.end <= scope.end }
+}
+
+// A property, key, tag or type name keeps its spelling, because changing it changes what the code means.
+fn Parser.is_fixed(p: Parser, n: Node) -> bool {
+    let owner = p.nodes[n.parent]
+    match owner.kind {
+        .PropertyAccess | .PropertyAssignment | .Property | .Method | .AccessorDeclaration | .EnumMember | .JsxAttribute => n.role == .Name,
+        .BindingElement => n.role == .Property || (p.nodes[owner.parent].kind == .ObjectBinding && p.named(n.parent, .Property) == 0),
+        .QualifiedName | .Shorthand | .JsxOpening | .JsxSelfClosing | .JsxClosing | .TypeReference | .Instantiation | .ImportSpecifier | .ExportSpecifier => true,
         _ => false,
     }
-}
-
-fn binary_word(w: str) -> bool {
-    match w {
-        "+" | "-" | "*" | "/" | "%" | "**" | "<" | "<=" | ">" | ">=" | "==" | "===" | "!=" | "!==" | "in" | "instanceof" | "&&" | "||" | "??" | "|" | "^" | "&" | "<<" | ">>" | ">>>" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&&=" | "||=" | "??=" | "|=" | "^=" | "&=" | "<<=" | ">>=" | ">>>=" | "?" => true,
-        _ => false,
-    }
-}
-
-fn right_operand(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, i: u64) {
-    if jumps[i] != i || lex[i].tag == PUNCT || (words[i] is "new" | "typeof" | "await" | "void" | "function" | "async") { return }
-    if words[i + 1] is "." | "?." | "(" | "[" | "!" | "as" | "++" | "--" | "=>" { return }
-    if i + 1 < jumps.len() && words[i + 1] == "<" && jumps[i + 1] > i + 1 { return }
-    b.roles[i].operation = true
-}
-
-fn left_operand(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>, i: u64) {
-    if jumps[i] != i || lex[i].tag == PUNCT || b.roles[i].typed { return }
-    let before: view str = word_before(words, i)
-    if before is "." | "?." | "!" | "~" | "typeof" | "await" | "new" | "void" | "delete" | "++" | "--" { return }
-    if before is "+" | "-" && !b.roles[i - 1].operation { return }
-    b.roles[i].operation = true
-}
-
-// Operations include the direct child tokens of binary expressions, ternaries
-// and if statements. A nested call or property access owns its own tokens.
-fn operations(mut b: Bindings, words: Vec<str>, lex: Vec<Lex>, jumps: Vec<u64>) {
-    let n = lex.len()
-    for i in 0..n {
-        let w: view str = words[i]
-        let prev: view str = word_before(words, i)
-        let next: view str = words[i + 1]
-        let role = b.roles[i]
-        if !(lex[i].tag == PUNCT || lex[i].tag == IDENT) || role.typed || role.initializer || role.fixed || property_after(prev) { continue }
-        if w == "if" && next == "(" {
-            b.roles[i].operation = true
-            b.roles[i + 1].operation = true
-            let close = jumps[i + 1]
-            b.roles[close].operation = true
-            if close == i + 3 { b.roles[i + 2].operation = true }
-        } else if w == "else" { b.roles[i].operation = true }
-        else if i > 0 && i + 1 < n && binary_word(w) {
-            if (w == "<" || w == ">") && jumps[i] != i { continue }
-            if lex[i - 1].tag == TEMPLATE && prev.ends_with("{") { continue }
-            if lex[i - 1].tag == JSX_TAG || lex[i + 1].tag == JSX_TAG || next == "/" || prev == "/" || next == ">" { continue }
-            if w == "?" && (next is ":" | "," | ")" | "=") { continue }
-            if lex[i - 1].tag == PUNCT && !(prev is ")" | "]" | "}" | "!" | "++" | "--") { continue }
-            if prev is "return" | "throw" | "export" | "import" | "function" { continue }
-            b.roles[i].operation = true
-            if w == "?" {
-                let colon = binding_end(words, lex, jumps, i + 1)
-                if words[colon] == ":" {
-                    b.roles[colon].operation = true
-                    if colon + 1 < n { right_operand(mut b, words, lex, jumps, colon + 1) }
-                }
-            }
-            left_operand(mut b, words, lex, jumps, i - 1)
-            right_operand(mut b, words, lex, jumps, i + 1)
-        }
-    }
-}
-
-// A type reference keeps its spelling. Type predicates, type queries and named
-// tuple elements can still mention a local or a name assumed by a draft.
-fn renameable(words: Vec<str>, i: u64, role: Role) -> bool {
-    if role.fixed || words[i].starts_with("#") { return false }
-    let prev: view str = word_before(words, i)
-    if property_after(prev) {
-        return i >= 2 && prev == "." && ((words[i - 2] == "import" && words[i] == "meta") || (words[i - 2] == "new" && words[i] == "target"))
-    }
-    if !role.typed || role.binding { return true }
-    let next: view str = words[i + 1]
-    (prev == "typeof" && next != ".") || next == "is" || (prev is "[" | "," && (next == ":" || (next == "?" && words[i + 2] == ":")))
-}
-
-fn classify(s: Structure, assumed: Set<str>, mut result: Scan) -> Vec<Norm> {
-    let lexemes: view Vec<Lex> = s.tokens
-    let jumps: view Vec<u64> = s.pair
-    let n = lexemes.len()
-    // Two sentinels keep lookahead valid on partial input.
-    let words: Vec<str> = Vec.with_capacity(n + 2)
-    for i in 0..n { words.push(s.at(i).to_owned()) }
-    words.push("")
-    words.push("")
-    let b = Bindings { top: [], scopes: [], roles: Vec.filled(n, Role {}) }
-    declarations(mut b, words, s)
-    operations(mut b, words, lexemes, jumps)
-    for name in b.scopes.keys_view() { result.locals.push(name.clone()) }
-    for name in b.top.items_view() { result.top.push(name.clone()) }
-    let norms: Vec<Norm> = Vec.with_capacity(n)
-    for i in 0..n {
-        let t = lexemes[i]
-        let w: view str = words[i]
-        let prev: view str = word_before(words, i)
-        let role = b.roles[i]
-        let keyword = t.tag == IDENT && syntax_word(w, prev, words[i + 1], role)
-        let content = t.tag != PUNCT && !keyword
-        let code = role.code || (role.operation && !(w is "(" | ")")) || t.tag == JSX_TAG || (t.tag == IDENT && !role.key && (!keyword || !(w is "true" | "false" | "null")))
-        let local = false
-        let fixed = if t.tag == STRING || t.tag == TEMPLATE { r"$str" }
-            else if t.tag == NUMBER { r"$num" }
-            else if t.tag == REGEX { r"$re" }
-            else if t.tag == IDENT && !keyword && renameable(words, i, role) {
-                let name = identifier_name(words[i])
-                local = local_at(b, assumed, name, i)
-                if local { name } else { w.to_owned() }
-            } else { w.to_owned() }
-        let kind = if local { LOCAL } else if content { CONTENT } else { SYNTAX }
-        result.tokens.push(Token { start: t.start, end: t.end, kind, operation: role.operation })
-        norms.push(Norm { fixed: move fixed, local, code })
-    }
-    norms
 }

@@ -1,5 +1,61 @@
 namespace nicoslop
 
+// Tokens first, then the syntax tree's nodes. The parser relies on the order:
+// every word sorts from Name up, and a word after With can also be a name.
+@derive(Copy, Eq, Ord)
+enum Kind {
+    End, Unknown, Number, Str, Regex, Template, TemplateHead, TemplateMiddle, TemplateTail, JsxText, JsxSpace,
+    OpenBrace, CloseBrace, OpenParen, CloseParen, OpenBracket, CloseBracket,
+    Dot, Dots, QuestionDot, Semicolon, Comma, Colon, Question, Arrow, At,
+    Less, LessSlash, Greater, Relational, Equality, ShiftLeft, Shift, Plus, Minus, Star, Power, Slash, Percent, Step,
+    Amp, Bar, Caret, Bang, Tilde, And, Or, Coalesce, Equals, StarEquals, SlashEquals, Assign,
+    Name, PrivateName,
+    Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export, Extends, False, Finally,
+    For, Function, If, Import, In, Instanceof, New, Null, Return, Super, Switch, This, Throw, True, Try, Typeof, Var, Void, While, With,
+    Implements, Interface, Let, Package, Private, Protected, Public, Static, Yield,
+    Abstract, Accessor, As, Asserts, Assert, Async, Await, Constructor, Declare, Defer, From, Get, Global, Infer, Intrinsic, Is, Keyof,
+    Module, Namespace, Of, Out, Override, Readonly, Require, Satisfies, Set, Type, Unique, Using, TypeWord,
+
+    Other, JsDoc, JsDocOptional, JsDocFunction,
+    SourceFile, Block, ModuleBlock, CaseBlock, CaseClause, CatchClause, Iteration, IfStatement,
+    VarList, BlockList, Variable, Parameter, TypeParameter, ObjectBinding, ArrayBinding, BindingElement,
+    FunctionDeclaration, FunctionExpression, ArrowFunction, Method, AccessorDeclaration, Signature, FunctionType, ParenthesizedType,
+    ClassDeclaration, ClassExpression, InterfaceDeclaration, TypeAlias, EnumDeclaration, EnumMember, TypeLiteral, Property,
+    PropertyAssignment, Shorthand, ObjectLiteral, ArrayLiteral, Binary, Conditional, Operand, Instantiation,
+    PropertyAccess, QualifiedName, TypeReference,
+    ImportDeclaration, ImportEquals, ImportClause, NamespaceImport, ImportSpecifier, ExportSpecifier, ExportFrom,
+    JsxElement, JsxFragment, JsxOpening, JsxOpeningFragment, JsxSelfClosing, JsxClosing, JsxAttribute
+}
+
+@derive(Copy)
+struct Lex { kind: Kind, start: u64, end: u64, newline: bool }
+
+fn keyword(word: str) -> Kind {
+    if word.contains("\\") {
+        let name = identifier_name(word)
+        return if name == word { .Name } else { keyword(name) }
+    }
+    if word.len() < 2 || word.len() > 11 || !std.text.is_ascii_lower(word.byte(0)) { return .Name }
+    match word {
+        "break" => .Break, "case" => .Case, "catch" => .Catch, "class" => .Class, "const" => .Const, "continue" => .Continue,
+        "debugger" => .Debugger, "default" => .Default, "delete" => .Delete, "do" => .Do, "else" => .Else, "enum" => .Enum,
+        "export" => .Export, "extends" => .Extends, "false" => .False, "finally" => .Finally, "for" => .For, "function" => .Function,
+        "if" => .If, "import" => .Import, "in" => .In, "instanceof" => .Instanceof, "new" => .New, "null" => .Null,
+        "return" => .Return, "super" => .Super, "switch" => .Switch, "this" => .This, "throw" => .Throw, "true" => .True,
+        "try" => .Try, "typeof" => .Typeof, "var" => .Var, "void" => .Void, "while" => .While, "with" => .With,
+        "implements" => .Implements, "interface" => .Interface, "let" => .Let, "package" => .Package, "private" => .Private,
+        "protected" => .Protected, "public" => .Public, "static" => .Static, "yield" => .Yield,
+        "abstract" => .Abstract, "accessor" => .Accessor, "as" => .As, "asserts" => .Asserts, "assert" => .Assert,
+        "async" => .Async, "await" => .Await, "constructor" => .Constructor, "declare" => .Declare, "defer" => .Defer,
+        "from" => .From, "get" => .Get, "global" => .Global, "infer" => .Infer, "intrinsic" => .Intrinsic, "is" => .Is,
+        "keyof" => .Keyof, "module" => .Module, "namespace" => .Namespace, "of" => .Of, "out" => .Out, "override" => .Override,
+        "readonly" => .Readonly, "require" => .Require, "satisfies" => .Satisfies, "set" => .Set, "type" => .Type,
+        "unique" => .Unique, "using" => .Using,
+        "any" | "bigint" | "boolean" | "never" | "number" | "object" | "string" | "symbol" | "undefined" | "unknown" => .TypeWord,
+        _ => .Name,
+    }
+}
+
 fn lex_byte(s: str, at: u64) -> u8 {
     if at < s.len() { s.byte(at) } else { 0 }
 }
@@ -9,20 +65,49 @@ fn lex_break(s: str, at: u64) -> bool {
     c is '\n' | '\r' || (c == 0xe2 && lex_byte(s, at + 1) == 0x80 && lex_byte(s, at + 2) is 0xa8 | 0xa9)
 }
 
+// The width of the whitespace character here, or 0.
+fn lex_space(s: str, at: u64) -> u64 {
+    let c = lex_byte(s, at)
+    if c < 128 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    let d = std.text.decode_char(s, at)
+    if std.text.is_whitespace(d.c) || d.c is 0x200b | 0xfeff { d.len } else { 0 }
+}
+
+// Git writes seven of these characters at the start of a line around a merge conflict.
+fn lex_conflict(s: str, at: u64) -> bool {
+    if at + 7 >= s.len() || (at > 0 && !(s.byte(at - 1) is '\n' | '\r')) { return false }
+    let c = s.byte(at)
+    for i in 1..7 {
+        if s.byte(at + i) != c { return false }
+    }
+    c == '=' || s.byte(at + 7) == ' '
+}
+
+fn lex_conflict_end(s: str, at: u64) -> u64 {
+    let mark = s.byte(at)
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if mark is '<' | '>' {
+            if lex_break(s, i) { break }
+        } else if c is '=' | '>' && c != mark && lex_conflict(s, i) { break }
+        i += 1
+    }
+    i
+}
+
 // Return the first byte of a token and remember line breaks for semicolon insertion.
 fn lex_trivia(s: str, from: u64, comments: bool) -> (u64, bool) {
     let i = from
     let newline = false
     while i < s.len() {
         let c = s.byte(i)
-        if c >= 128 {
-            let d = std.text.decode_char(s, i)
-            if d.c != 0xfeff && !std.text.is_whitespace(d.c) { break }
+        let space = lex_space(s, i)
+        if space > 0 {
             newline = newline || lex_break(s, i)
-            i += d.len
-        } else if c == ' ' || (c >= 9 && c <= 13) {
-            newline = newline || lex_break(s, i)
-            i += 1
+            i += space
+        } else if c is '<' | '>' | '=' | '|' && lex_conflict(s, i) {
+            i = lex_conflict_end(s, i)
         } else if !comments {
             break
         } else if (c == '/' && lex_byte(s, i + 1) == '/') || (i == 0 && s.starts_with("#!")) {
@@ -43,37 +128,43 @@ fn lex_trivia(s: str, from: u64, comments: bool) -> (u64, bool) {
     (i, newline)
 }
 
-fn lex_name_start(c: u8) -> bool {
-    std.text.is_ascii_alpha(c) || c is '_' | '$' | '\\' || c >= 128
+// The character that a \u0041 or \u{41} escape stands for, unless the escape is malformed.
+fn lex_escape(s: str, at: u64) -> Option<std.text.Decoded> {
+    let braces = lex_byte(s, at + 2) == '{'
+    let first = if braces { at + 3 } else { at + 2 }
+    let i = first
+    while std.text.is_ascii_hexdigit(lex_byte(s, i)) && (braces || i < first + 4) { i += 1 }
+    let whole = if braces { i > first && lex_byte(s, i) == '}' } else { i == first + 4 }
+    if !whole || lex_byte(s, at + 1) != 'u' { return .None }
+    let .Some(c) = std.text.Char.check(std.num.min(std.num.parse_u64_radix(s[first..i], 16) ?? 0x110000, 0x110000).to_u32()) else { return .None }
+    .Some(std.text.Decoded { c, len: i - at + if braces { 1 } else { 0 } })
 }
 
+// The end of the name here, or its start when no name begins here.
 fn lex_name(s: str, from: u64, jsx: bool) -> u64 {
     let i = from
     while i < s.len() {
         let c = s.byte(i)
-        if c >= 128 {
-            let d = std.text.decode_char(s, i)
-            if d.c == 0xfeff || std.text.is_whitespace(d.c) { break }
-            i += d.len
-        } else if c == '\\' && lex_byte(s, i + 1) == 'u' {
-            i += 2
-            if lex_byte(s, i) == '{' {
-                i += 1
-                while std.text.is_ascii_hexdigit(lex_byte(s, i)) { i += 1 }
-                if lex_byte(s, i) == '}' { i += 1 }
-            }
-        } else if lex_name_start(c) || std.text.is_ascii_digit(c) || (jsx && c == '-') {
+        if std.text.is_ascii_alpha(c) || c is '_' | '$' || (i > from && std.text.is_ascii_digit(c)) || (jsx && c == '-') {
             i += 1
-        } else { break }
+            continue
+        }
+        if c < 128 && c != '\\' { break }
+        let .Some(d) = if c == '\\' { lex_escape(s, i) } else { Option.Some(std.text.decode_char(s, i)) } else { break }
+        // An accent or vowel sign belongs to the letter before it.
+        let part = std.text.is_alphabetic(d.c) || d.c is '_' | '$' ||
+            (i > from && (std.text.is_alphanumeric(d.c) || (c >= 128 && std.text.prev_grapheme(s, i + d.len) < i)))
+        if !part { break }
+        i += d.len
     }
     i
 }
 
-fn lex_digits(s: str, from: u64, hex: bool) -> u64 {
+fn lex_digits(s: str, from: u64, base: u8) -> u64 {
     let i = from
     while i < s.len() {
         let c = s.byte(i)
-        if c != '_' && !std.text.is_ascii_digit(c) && !(hex && std.text.is_ascii_hexdigit(c)) { break }
+        if c != '_' && !(std.text.is_ascii_digit(c) && c - '0' < base) && !(base == 16 && std.text.is_ascii_hexdigit(c)) { break }
         i += 1
     }
     i
@@ -81,32 +172,36 @@ fn lex_digits(s: str, from: u64, hex: bool) -> u64 {
 
 fn lex_number(s: str, from: u64) -> u64 {
     let i = from
-    let prefix = lex_byte(s, i + 1)
-    if s.byte(i) == '0' && prefix is 'x' | 'X' | 'b' | 'B' | 'o' | 'O' {
-        i = lex_digits(s, i + 2, prefix is 'x' | 'X')
-    } else {
-        i = lex_digits(s, i, false)
-        if lex_byte(s, i) == '.' { i = lex_digits(s, i + 1, false) }
-        if lex_byte(s, i) is 'e' | 'E' {
-            i += 1
-            if lex_byte(s, i) is '+' | '-' { i += 1 }
-            i = lex_digits(s, i, false)
-        }
+    let base: u8 = if s.byte(i) != '0' || i + 2 >= s.len() { 10 } else {
+        match lex_byte(s, i + 1) { 'x' | 'X' => 16, 'o' | 'O' => 8, 'b' | 'B' => 2, _ => 10 }
     }
-    if lex_byte(s, i) == 'n' { i += 1 }
+    if base != 10 {
+        i = lex_digits(s, i + 2, base)
+        return if lex_byte(s, i) == 'n' { i + 1 } else { i }
+    }
+    i = lex_digits(s, i, 10)
+    // An old octal literal such as 017 ends before a decimal point.
+    if s.byte(from) == '0' && i > from + 1 && lex_digits(s, from, 8) == i && !s[from..i].contains("_") { return i }
+    let whole = i
+    if lex_byte(s, i) == '.' { i = lex_digits(s, i + 1, 10) }
+    if lex_byte(s, i) is 'e' | 'E' {
+        i += 1
+        if lex_byte(s, i) is '+' | '-' { i += 1 }
+        i = lex_digits(s, i, 10)
+    }
+    if lex_byte(s, i) == 'n' && (i == whole || lex_name(s, i, false) == i + 1) { i += 1 }
     i
 }
 
-// A template head includes the opening backtick and interpolation opener.
-// Each later chunk starts at the interpolation's closing brace.
-fn lex_string(s: str, from: u64, quote: u8, attr: bool) -> (u64, bool) {
+// A template piece ends at the closing backtick or after an interpolation opener.
+fn lex_string(s: str, from: u64, quote: u8, attribute: bool) -> (u64, bool) {
     let i = from + 1
     while i < s.len() {
         let c = s.byte(i)
         if c == quote { return (i + 1, false) }
         if quote == '`' && c == '$' && lex_byte(s, i + 1) == '{' { return (i + 2, true) }
-        if !attr && quote != '`' && c is '\n' | '\r' { break }
-        if !attr && c == '\\' && i + 1 < s.len() {
+        if !attribute && quote != '`' && c is '\n' | '\r' { break }
+        if !attribute && c == '\\' && i + 1 < s.len() {
             i += 1
             if s.byte(i) == '\r' && lex_byte(s, i + 1) == '\n' { i += 1 }
         }
@@ -115,327 +210,159 @@ fn lex_string(s: str, from: u64, quote: u8, attr: bool) -> (u64, bool) {
     (i, false)
 }
 
+// An unfinished regex stops at the bracket that closes the code around it.
 fn lex_regex(s: str, from: u64) -> u64 {
     let i = from + 1
     let bracket = false
     while i < s.len() && !lex_break(s, i) {
         let c = s.byte(i)
+        if c == '\\' {
+            i += 1
+            if i >= s.len() || lex_break(s, i) { break }
+        } else if c == '/' && !bracket {
+            // Flags may begin with a digit, as in the date 04/09/25.
+            return lex_name(s, lex_digits(s, i + 1, 10), false)
+        } else if c == '[' { bracket = true }
+        else if c == ']' { bracket = false }
         i += 1
-        if c == '/' && !bracket { return lex_name(s, i, false) }
-        if c == '[' { bracket = true }
-        if c == ']' { bracket = false }
-        if c == '\\' && i < s.len() && !lex_break(s, i) { i += 1 }
     }
-    from
+    let stop = i
+    let classes = 0u64
+    let groups = 0u64
+    let quantifier = false
+    i = from + 1
+    while i < stop {
+        let c = s.byte(i)
+        if c == '\\' { i += 1 }
+        else if c == '[' { classes += 1 }
+        else if c == ']' && classes > 0 { classes -= 1 }
+        else if classes == 0 {
+            if c == '{' { quantifier = true }
+            else if c == '}' && quantifier { quantifier = false }
+            else if !quantifier {
+                if c == '(' { groups += 1 }
+                else if c == ')' && groups > 0 { groups -= 1 }
+                else if c is ')' | ']' | '}' { break }
+            }
+        }
+        i += 1
+    }
+    if i > stop { i = stop }
+    while i > from + 1 && s.byte(i - 1) is ' ' | '\t' | ';' { i -= 1 }
+    i
 }
 
-fn lex_operator(s: str, i: u64) -> u64 {
+fn lex_operator(s: str, i: u64, jsx: bool) -> (Kind, u64) {
     let a = s.byte(i)
     let b = lex_byte(s, i + 1)
     let c = lex_byte(s, i + 2)
-    if a == '.' && b == '.' && c == '.' { return i + 3 }
-    if a == '?' && b == '.' && !std.text.is_ascii_digit(c) { return i + 2 }
-    if a == '=' && b == '>' { return i + 2 }
-    if b == '=' && a is '=' | '!' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | '&' | '|' | '^' {
-        if c == '=' && a is '=' | '!' { return i + 3 }
-        return i + 2
+    match a {
+        '{' => (.OpenBrace, i + 1),
+        '}' => (.CloseBrace, i + 1),
+        '(' => (.OpenParen, i + 1),
+        ')' => (.CloseParen, i + 1),
+        '[' => (.OpenBracket, i + 1),
+        ']' => (.CloseBracket, i + 1),
+        ';' => (.Semicolon, i + 1),
+        ',' => (.Comma, i + 1),
+        ':' => (.Colon, i + 1),
+        '@' => (.At, i + 1),
+        '~' => (.Tilde, i + 1),
+        // The parser joins >> and >= when the grammar allows an operator here.
+        '>' => (.Greater, i + 1),
+        '.' => if b == '.' && c == '.' { (.Dots, i + 3) } else { (.Dot, i + 1) },
+        '?' => if b == '.' && !std.text.is_ascii_digit(c) { (.QuestionDot, i + 2) }
+            else if b != '?' { (.Question, i + 1) }
+            else if c == '=' { (.Assign, i + 3) } else { (.Coalesce, i + 2) },
+        '=' => if b == '=' { (.Equality, if c == '=' { i + 3 } else { i + 2 }) }
+            else if b == '>' { (.Arrow, i + 2) } else { (.Equals, i + 1) },
+        '!' => if b == '=' { (.Equality, if c == '=' { i + 3 } else { i + 2 }) } else { (.Bang, i + 1) },
+        '<' => if b == '<' { if c == '=' { (.Assign, i + 3) } else { (.ShiftLeft, i + 2) } }
+            else if b == '=' { (.Relational, i + 2) }
+            else if jsx && b == '/' && c != '*' { (.LessSlash, i + 2) } else { (.Less, i + 1) },
+        '+' | '-' => if b == a { (.Step, i + 2) } else if b == '=' { (.Assign, i + 2) }
+            else { (if a == '+' { Kind.Plus } else { Kind.Minus }, i + 1) },
+        '*' => if b == '*' { if c == '=' { (.Assign, i + 3) } else { (.Power, i + 2) } }
+            else if b == '=' { (.StarEquals, i + 2) } else { (.Star, i + 1) },
+        '/' => if b == '=' { (.SlashEquals, i + 2) } else { (.Slash, i + 1) },
+        '%' => if b == '=' { (.Assign, i + 2) } else { (.Percent, i + 1) },
+        '^' => if b == '=' { (.Assign, i + 2) } else { (.Caret, i + 1) },
+        '&' | '|' => if b == a {
+                if c == '=' { (.Assign, i + 3) } else { (if a == '&' { Kind.And } else { Kind.Or }, i + 2) }
+            } else if b == '=' { (.Assign, i + 2) }
+            else { (if a == '&' { Kind.Amp } else { Kind.Bar }, i + 1) },
+        // The replacement character marks bytes that aren't text, so nothing after it is code.
+        _ => {
+            let d = std.text.decode_char(s, i)
+            (.Unknown, if d.c == 0xfffd { s.len() } else { i + d.len })
+        },
     }
-    if a == b {
-        if a is '+' | '-' { return i + 2 }
-        if a is '<' | '>' | '*' | '&' | '|' | '?' {
-            let end = if a == '>' && c == '>' { i + 3 } else { i + 2 }
-            if lex_byte(s, end) == '=' { return end + 1 }
-            return end
-        }
-    }
-    i + 1
 }
 
-// In a TSX type annotation, <T>(value: T) => T can omit the trailing comma.
-fn lex_signature(s: str, from: u64, member: bool) -> bool {
-    let (open, _) = lex_trivia(s, from, true)
-    if lex_byte(s, open) != '(' { return false }
-    let i = open + 1
-    let depth = 1u64
-    let interpolations: Vec<u64> = []
-    let braces = 0u64
-    while i < s.len() {
-        let (pos, _) = lex_trivia(s, i, true)
-        if pos == s.len() { break }
-        i = pos
-        let c = s.byte(i)
-        let resume = c == '}' && !interpolations.is_empty() && interpolations[interpolations.len() - 1] == braces
-        if resume || c is '\'' | '"' | '`' {
-            if resume { let _ = interpolations.try_pop() }
-            let (stop, more) = lex_string(s, i, if resume { '`' } else { c }, false)
-            if more { interpolations.push(braces) }
-            i = stop
-            continue
-        }
-        if c == '{' { braces += 1 }
-        if c == '}' && braces > 0 { braces -= 1 }
-        if c == '<' && lex_byte(s, i + 1) == '/' { break }
-        if c == '(' { depth += 1 }
-        if c == ')' {
-            depth -= 1
-            if depth == 0 {
-                let (after, _) = lex_trivia(s, i + 1, true)
-                return (member && lex_byte(s, after) == ':') || s[after..s.len()].starts_with("=>")
-            }
-        }
-        i += if c < 128 { 1u64 } else { std.text.decode_char(s, i).len }
+// Read the token after `from` as if it began an expression operator or operand.
+// The parser asks again where the grammar needs a regex, a template piece or JSX.
+fn lex(s: str, from: u64, jsx: bool) -> Lex {
+    let (start, newline) = lex_trivia(s, from, true)
+    if start >= s.len() { return Lex { kind: .End, start, end: start, newline } }
+    let c = s.byte(start)
+    if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(lex_byte(s, start + 1))) {
+        return Lex { kind: .Number, start, end: lex_number(s, start), newline }
     }
-    false
-}
-
-// In TSX, a generic arrow can begin with <T,> or <T extends ...>.
-fn lex_jsx_start(s: str, i: u64, member: bool) -> bool {
-    let c = lex_byte(s, i + 1)
-    if c == '>' { return true }
-    if !lex_name_start(c) { return false }
-    let end = lex_name(s, i + 1, true)
-    let (next, _) = lex_trivia(s, end, true)
-    if lex_byte(s, next) is ',' | '=' { return false }
-    if lex_byte(s, next) == '>' {
-        return !lex_signature(s, next + 1, member)
+    if c is '\'' | '"' {
+        let (end, _) = lex_string(s, start, c, false)
+        return Lex { kind: .Str, start, end, newline }
     }
-    if s[i + 1..end] == "const" && lex_name_start(lex_byte(s, next)) { return false }
-    if s[next..lex_name(s, next, true)] == "extends" {
-        let (after, _) = lex_trivia(s, next + 7, true)
-        return lex_byte(s, after) is '=' | '>' | '/'
+    if c == '`' {
+        let (end, more) = lex_string(s, start, c, false)
+        return Lex { kind: if more { .TemplateHead } else { .Template }, start, end, newline }
     }
-    true
-}
-
-@derive(Copy)
-enum LexMode { Script, Tag, Closing, Body, Interpolation, TypeArg }
-
-// Keep the owner of a group until its closing delimiter. A previous
-// sibling's parameter list or nested object cannot change a type into JSX.
-@derive(Copy)
-struct LexGroup {
-    angles: u64 = 0, typed: bool = false, statement: bool = false, members: bool = false, expression: bool = false
-}
-
-fn type_alias(text: str, tokens: Vec<Lex>, end: u64) -> bool {
-    let i = end
-    let depth = 0u64
-    while i > 0 {
-        let part: view str = raw_at(text, tokens, i - 1)
-        if part == ">" { depth += 1 }
-        if depth == 0 { break }
-        if part == "<" { depth -= 1 }
-        i -= 1
+    if c == '#' && lex_byte(s, start + 1) != '!' {
+        return Lex { kind: .PrivateName, start, end: lex_name(s, start + 1, false), newline }
     }
-    i >= 2 && raw_at(text, tokens, i - 2) == "type"
-}
-
-// A type can have a call signature after any completed member, with
-// either a separator or a line break. An expression cannot.
-fn signature_position(text: str, tokens: Vec<Lex>, parent: LexGroup, newline: bool) -> bool {
-    if tokens.is_empty() { return false }
-    let last = tokens.len() - 1
-    let prev: view str = raw_at(text, tokens, last)
-    prev == "new" || (parent.members && (prev is "{" | "," | ";" || (newline && (prev == ">" || ends_value(text, tokens, last)))))
-}
-
-// Distinguish what may follow the brace from what may occur inside it.
-// A declaration can precede a regex, a type can contain call signatures,
-// and an interface or a type alias allows both.
-fn brace_context(text: str, tokens: Vec<Lex>, parent: LexGroup, angles: u64) -> (bool, bool) {
-    let i = tokens.len()
-    if i == 0 { return (true, false) }
-    let prev: view str = raw_at(text, tokens, i - 1)
-    if prev is ";" | "}" | "{" | "try" | "finally" | "else" | "do" { return (true, false) }
-    if prev is "(" | "[" | "," | "return" | "yield" { return (false, prev is "(" | "[" | ",") }
-    if prev == ":" && !parent.members && !parent.expression && i >= 2 && tokens[i - 2].tag == IDENT &&
-        (i == 2 || tokens[i - 2].newline || raw_at(text, tokens, i - 3) is ";" | "{" | "}" | ")" | ":" | "do" | "else") {
-        return (true, false)
+    let end = lex_name(s, start, false)
+    if end > start {
+        let word: view str = s[start..end]
+        return Lex { kind: keyword(word), start, end, newline }
     }
-    // An arrow in a type declaration returns a type. An arrow in an
-    // initializer or JSX expression opens an executable block.
-    let arrow = prev == "=>"
-    let type_start = prev is ":" | "|" | "&" | "?" | "as" | "satisfies" | "extends" | "<"
-    // Skip complete nested groups in the header, including an earlier
-    // object in a union or conditional type.
-    let depth = 0u64
-    while i > 0 {
-        i -= 1
-        let word: view str = raw_at(text, tokens, i)
-        if word is ")" | ">" | "]" | "}" { depth += 1; continue }
-        if word is "(" | "<" | "[" | "{" {
-            if depth == 0 {
-                if arrow && word == "(" && i > 0 {
-                    let before: view str = raw_at(text, tokens, i - 1)
-                    return (false, type_start || before == ":" || (before == "=" && type_alias(text, tokens, i - 1)))
-                }
-                break
-            }
-            depth -= 1
-            continue
-        }
-        if depth > 0 { continue }
-        if arrow && word == ":" { type_start = parent.members || !parent.expression }
-        if i > 0 && property_after(raw_at(text, tokens, i - 1)) { continue }
-        if word == "=" {
-            if type_alias(text, tokens, i) { return (true, true) }
-            return (false, (type_start && !arrow) || (prev == "=" && angles > 0))
-        }
-        if word is "let" | "const" | "var" && type_start { return (true, true) }
-        if word is "function" | "interface" | "class" | "enum" | "namespace" {
-            if type_start { return (false, true) }
-            if i > 0 && raw_at(text, tokens, i - 1) == "async" { i -= 1 }
-            let before: view str = if i == 0 { "" } else { raw_at(text, tokens, i - 1) }
-            let declared = i == 0 || before is ";" | "}" | "export" | "default" | "declare" | "abstract" ||
-                (before == "{" && !parent.expression) || (word == "enum" && before == "const") ||
-                (tokens[i].newline && !(tokens[i - 1].tag == TEMPLATE && before.ends_with("{")) && (before == ">" || ends_value(text, tokens, i - 1)))
-            return (declared, word is "interface" | "class")
-        }
-        if tokens[i].tag == PUNCT && !(word is ":" | "?" | "-" | "*" | "." | "|" | "&" | "," | "=>") { break }
+    let (kind, stop) = lex_operator(s, start, jsx)
+    Lex { kind, start, end: stop, newline }
+}
+
+// JSX text runs to the next tag or expression. Whitespace that spans lines isn't rendered.
+fn lex_jsx_text(s: str, from: u64) -> Lex {
+    let c = lex_byte(s, from)
+    if from >= s.len() || c is '<' | '{' {
+        let (kind, end) = if from >= s.len() { (Kind.End, from) }
+            else if c == '{' { (Kind.OpenBrace, from + 1) }
+            else if lex_byte(s, from + 1) == '/' { (Kind.LessSlash, from + 2) }
+            else { (Kind.Less, from + 1) }
+        return Lex { kind, start: from, end, newline: false }
     }
-    (false, type_start)
-}
-
-// A type name may be qualified. Only an annotation or type declaration
-// may close its angle immediately before the assignment operator.
-fn annotated_angle(text: str, tokens: Vec<Lex>, parent: LexGroup) -> bool {
-    let n = tokens.len()
-    while n >= 3 && raw_at(text, tokens, n - 2) == "." { n -= 2 }
-    if n < 2 { return false }
-    let before: view str = raw_at(text, tokens, n - 2)
-    if before == "type" { return true }
-    before == ":" && (parent.members || (n >= 4 && raw_at(text, tokens, n - 4) is "const" | "let" | "var" | "(" | ","))
-}
-
-// Two preceding comparisons can leave two apparent type arguments open.
-// A shift followed by a value cannot close a nested generic.
-fn shift_value(text: str, start: u64) -> bool {
-    let (at, newline) = lex_trivia(text, lex_operator(text, start), true)
-    let c = lex_byte(text, at)
-    if std.text.is_ascii_digit(c) || c is '+' | '-' | '~' | '!' | '\'' | '"' | '`' { return true }
-    if newline || !lex_name_start(c) { return false }
-    !(text[at..lex_name(text, at, false)] is "extends" | "implements" | "as" | "satisfies" | "in" | "of" | "instanceof")
-}
-
-@derive(Copy)
-enum Language { JavaScript, TypeScript, Tsx }
-
-fn lex(text: str, language: Language) -> Vec<Lex> {
-    let tokens: Vec<Lex> = []
-    let modes: Vec<LexMode> = []
-    let groups: Vec<LexGroup> = []
-    let mode = LexMode.Script
-    let operand = true
-    let control = false
-    let property = false
-    let typed = false
-    let angles = 0u64
-    let offset = 0u64
-    while offset < text.len() {
-        let (start, newline) = lex_trivia(text, offset, !(mode is .Body))
-        if start == text.len() { break }
-        let c = text.byte(start)
-        let next = lex_byte(text, start + 1)
-        let end = start + 1
-        let tag = PUNCT
-        let parent = if groups.is_empty() { LexGroup {} } else { groups[groups.len() - 1] }
-        let script = mode is .Script
-        let in_tag = mode is .Tag | .Closing
-        let expects_operand = false
-        let was_control = control
-        control = false
-        if mode is .Body && c != '<' && c != '{' {
-            tag = JSX_TEXT
-            while end < text.len() && !(text.byte(end) is '<' | '{') { end += 1 }
-        } else if c == '<' && (mode is .Body || (!(language is .TypeScript) && script && operand && lex_jsx_start(text, start, signature_position(text, tokens, parent, newline)))) {
-            if next == '/' {
-                mode = .Closing
-            } else {
-                modes.push(mode)
-                mode = .Tag
-            }
-        } else if in_tag && c == '>' {
-            if mode is .Closing || text.byte(start - 1) == '/' {
-                mode = modes.pop() ?? .Script
-            } else {
-                mode = .Body
-            }
-        } else if c == '<' && mode is .Tag | .TypeArg {
-            modes.push(mode)
-            mode = .TypeArg
-        } else if c == '>' && mode is .TypeArg {
-            mode = modes.pop() ?? .Tag
-        } else if c == '{' {
-            modes.push(mode)
-            mode = .Script
-            expects_operand = true
-        } else if c == '`' || (c == '}' && !modes.is_empty() && modes[modes.len() - 1] is .Interpolation) {
-            tag = TEMPLATE
-            if c == '}' { let _ = modes.try_pop() }
-            let (stop, more) = lex_string(text, start, '`', false)
-            end = stop
-            if more { modes.push(.Interpolation) }
-            mode = .Script
-            expects_operand = more
-        } else if c == '}' {
-            mode = modes.pop() ?? .Script
-        } else if c is '\'' | '"' {
-            tag = if in_tag { JSX_ATTR } else { STRING }
-            let (stop, _) = lex_string(text, start, c, in_tag)
-            end = stop
-        } else if lex_name_start(c) || (c == '#' && lex_name_start(next)) {
-            tag = if in_tag { JSX_TAG } else { IDENT }
-            end = lex_name(text, if c == '#' { start + 1 } else { start }, in_tag)
-            let name: view str = text[start..end]
-            if angles > 0 && newline && angle_boundary(text, tokens, tokens.len(), name) { angles = 0 }
-            if !property {
-                control = name is "if" | "for" | "while" | "with" | "switch" | "catch" | "else" | "do" | "try" | "finally"
-                expects_operand = name is "return" | "throw" | "case" | "yield" | "await" | "void" | "typeof" | "delete" | "new" | "in" | "of" | "instanceof" | "else" | "do" | "default"
-            }
-        } else if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(next)) {
-            tag = NUMBER
-            end = lex_number(text, start)
-        } else if !in_tag {
-            if c == '/' && operand {
-                let stop = lex_regex(text, start)
-                if stop > start {
-                    tag = REGEX
-                    end = stop
-                }
-            }
-            if tag == PUNCT {
-                if !(language is .JavaScript) && c == '>' && angles > 0 && (next != '>' || (angles > 1 && (typed || !shift_value(text, start)))) && (next != '=' || typed) {
-                    angles -= 1
-                } else {
-                    end = lex_operator(text, start)
-                    if c == '<' && end == start + 1 { angles += 1 }
-                }
-                let op: view str = text[start..end]
-                if op is ";" | "&&" | "||" | ">>" | ">>>" { angles = 0 }
-                if op == "<" && angles == 1 { typed = annotated_angle(text, tokens, parent) }
-                expects_operand = !(op is "]" | "." | "?." | "++" | "--") && (op != "!" || operand)
-            }
-        }
-        // Keep a type argument open across member separators in a nested type literal.
-        if tag == PUNCT && c is '(' | '[' | '{' {
-            let (statement, members) = if c == '{' && script { brace_context(text, tokens, parent, angles) } else { (false, false) }
-            let expression = c == '{' && !statement && !members && !was_control &&
-                (!script || (!tokens.is_empty() && raw_at(text, tokens, tokens.len() - 1) is "=" | "return" | "yield" | ":" | "," | "(" | "["))
-            groups.push(LexGroup { angles, typed, statement: was_control || statement, members, expression })
-            angles = 0
-        } else if tag == PUNCT && c is ')' | ']' | '}' {
-            let group = groups.pop() ?? LexGroup {}
-            typed = group.typed
-            angles = group.angles
-            if c == ')' || c == '}' {
-                expects_operand = group.statement
-                control = c == ')' && group.statement
-            }
-        }
-        property = tag == PUNCT && text[start..end] is "." | "?."
-        tokens.push(Lex { start, end, tag, newline })
-        operand = expects_operand
-        offset = end
+    let i = from
+    let blank = true
+    let lines = false
+    while i < s.len() && !(s.byte(i) is '<' | '{') {
+        // Past the first visible character `i` steps by byte, so it can no longer ask for a whole one.
+        let space = if blank { lex_space(s, i) } else { 0 }
+        if space == 0 { blank = false } else if lex_break(s, i) { lines = true }
+        i += if space == 0 { 1u64 } else { space }
     }
-    tokens
+    if i < s.len() && lex_conflict(s, i) { return Lex { kind: .Unknown, start: from, end: lex_conflict_end(s, i), newline: false } }
+    Lex { kind: if blank && lines { .JsxSpace } else { .JsxText }, start: from, end: i, newline: false }
+}
+
+// Two spellings of one name, one of them using a \u escape, are the same local.
+fn identifier_name(raw: view str) -> str {
+    if !raw.contains("\\") { return raw.to_owned() }
+    let decoded = ""
+    let i = 0u64
+    while true {
+        let next = raw.find_from("\\", i) ?? raw.len()
+        decoded.push(raw[i..next])
+        if next == raw.len() { break }
+        let .Some(d) = lex_escape(raw, next) else { return raw.to_owned() }
+        decoded.push(std.text.from_scalar(d.c))
+        i = next + d.len
+    }
+    decoded
 }

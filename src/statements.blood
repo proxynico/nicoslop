@@ -1,0 +1,653 @@
+namespace nicoslop
+
+fn starts_name_here(mut p: Parser) -> bool {
+    p.next()
+    (is_binding(p.kind) || p.kind == .OpenBrace) && !p.newline
+}
+
+// `for (using of of)` declares; `for (using of items)` loops over a variable called using.
+fn starts_using_loop(mut p: Parser) -> bool {
+    p.next()
+    if p.kind == .Of { return p.peek().kind is .Equals | .Semicolon | .Colon }
+    (is_binding(p.kind) || p.kind == .OpenBrace) && !p.newline
+}
+
+fn starts_await_using(mut p: Parser) -> bool {
+    p.next()
+    p.kind == .Using && starts_name_here(mut p)
+}
+
+// Words such as `type` and `module` declare something only when a name follows on the same line.
+fn starts_declaration(mut p: Parser) -> bool {
+    while true {
+        let kind = p.kind
+        if kind == .Using { return starts_name_here(mut p) }
+        if kind == .Await { return starts_await_using(mut p) }
+        if kind is .Var | .Let | .Const | .Function | .Class | .Enum { return true }
+        p.next()
+        match kind {
+            .Interface | .Type | .Defer => return !p.newline && p.is_name(p.kind),
+            .Module | .Namespace => return !p.newline && (p.kind == .Str || p.is_name(p.kind)),
+            .Abstract | .Accessor | .Async | .Declare | .Private | .Protected | .Public | .Readonly => {
+                if p.newline { return false }
+                if kind == .Declare && p.kind == .Type { return true }
+            },
+            .Global => return p.kind is .OpenBrace | .Name | .Export,
+            .Import => return p.kind is .Str | .Star | .OpenBrace || is_word(p.kind),
+            .Export => {
+                let after = if p.kind == .Type { p.peek().kind } else { p.kind }
+                if after is .Equals | .Star | .OpenBrace | .Default | .As | .At { return true }
+            },
+            .Static => (),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn Parser.starts_statement(mut p: Parser) -> bool {
+    match p.kind {
+        .At | .Semicolon | .OpenBrace | .Var | .Let | .Using | .Function | .Class | .Enum | .If | .Do | .While | .For | .Continue | .Break
+            | .Return | .With | .Switch | .Throw | .Try | .Debugger | .Catch | .Finally
+            | .Async | .Declare | .Interface | .Module | .Namespace | .Type | .Global | .Defer => true,
+        .Import => p.look(starts_declaration) || p.starts_operand(),
+        .Const | .Export => p.look(starts_declaration),
+        .Accessor | .Public | .Private | .Protected | .Static | .Readonly => {
+            let after = p.peek()
+            !is_word(after.kind) || after.newline || p.look(starts_declaration)
+        },
+        _ => p.starts_expression(),
+    }
+}
+
+fn Parser.condition(mut p: Parser) {
+    p.need(.OpenParen)
+    p.enclosed()
+    p.need(.CloseParen)
+}
+
+fn Parser.statement(mut p: Parser) {
+    let m = p.mark()
+    let kind = p.kind
+    match kind {
+        .Semicolon => p.next(),
+        .OpenBrace => return p.block(false),
+        .Var | .Function | .Class | .At => return p.declaration(),
+        .Let => if (p.look { q => q.next(); is_binding(q.kind) || q.kind is .OpenBrace | .OpenBracket }) { return p.declaration() }
+            else { return p.expression_statement(m) },
+        .Await | .Using | .Async | .Interface | .Type | .Module | .Namespace | .Declare | .Const | .Enum | .Export | .Import
+            | .Private | .Protected | .Public | .Abstract | .Accessor | .Static | .Readonly | .Global =>
+            if p.look(starts_declaration) { return p.declaration() } else { return p.expression_statement(m) },
+        .If => {
+            p.next()
+            p.condition()
+            p.statement()
+            if p.take(.Else) { p.statement() }
+            return p.close(m, .IfStatement)
+        },
+        .Do => {
+            p.next()
+            p.statement()
+            p.need(.While)
+            p.condition()
+            let _ = p.take(.Semicolon)
+            return p.close(m, .Iteration)
+        },
+        .While => {
+            p.next()
+            p.condition()
+            p.statement()
+            return p.close(m, .Iteration)
+        },
+        .For => return p.for_statement(m),
+        .Break | .Continue => {
+            p.next()
+            if !p.can_end() { p.name() }
+            p.semicolon()
+        },
+        .Return | .Throw => {
+            p.next()
+            if !(if kind == .Return { p.can_end() } else { p.newline }) { p.enclosed() }
+            p.semicolon()
+        },
+        .With => {
+            p.next()
+            p.condition()
+            p.statement()
+        },
+        .Switch => {
+            p.next()
+            p.condition()
+            let inner = p.mark()
+            p.need(.OpenBrace)
+            p.list(.Switch)
+            p.need(.CloseBrace)
+            p.close(inner, .CaseBlock)
+        },
+        .Try | .Catch | .Finally => {
+            p.need(.Try)
+            p.block(false)
+            let caught = p.kind == .Catch
+            if caught {
+                let inner = p.mark()
+                p.next()
+                if p.take(.OpenParen) {
+                    p.variable(false)
+                    p.need(.CloseParen)
+                }
+                p.block(false)
+                p.close(inner, .CatchClause)
+            }
+            if !caught || p.kind == .Finally {
+                p.need(.Finally)
+                p.block(false)
+            }
+        },
+        .Debugger => {
+            p.next()
+            p.semicolon()
+        },
+        _ => return p.expression_statement(m),
+    }
+    p.close(m, .Other)
+}
+
+fn Parser.expression_statement(mut p: Parser, m: Mark) {
+    p.enclosed()
+    if p.top_kind() == .Name && p.take(.Colon) { p.statement() } else { p.semicolon() }
+    p.close(m, .Other)
+}
+
+fn Parser.for_statement(mut p: Parser, m: Mark) {
+    p.next()
+    let awaits = p.take_leaf(.Await)
+    p.need(.OpenParen)
+    if p.kind is .Var | .Let | .Const || (p.kind == .Using && p.look(starts_using_loop)) || (p.kind == .Await && p.look(starts_await_using)) {
+        p.variables(true)
+    } else if p.kind != .Semicolon {
+        let saved = p.context
+        p.context.no_in = true
+        p.expression()
+        p.context = saved
+    }
+    if (if awaits { p.expect(.Of) } else { p.take(.Of) }) { p.enclosed_assignment() }
+    else if p.take(.In) { p.enclosed() }
+    else {
+        p.need(.Semicolon)
+        if !(p.kind is .Semicolon | .CloseParen) { p.enclosed() }
+        p.need(.Semicolon)
+        if p.kind != .CloseParen { p.enclosed() }
+    }
+    p.need(.CloseParen)
+    p.statement()
+    p.close(m, .Iteration)
+}
+
+fn Parser.case_clause(mut p: Parser) {
+    let m = p.mark()
+    if p.take(.Case) { p.enclosed() } else { p.need(.Default) }
+    p.need(.Colon)
+    p.list(.Case)
+    p.close(m, .CaseClause)
+}
+
+// Without its opening brace a block is empty, unless what follows can only be its body.
+fn Parser.block(mut p: Parser, open: bool) {
+    let m = p.mark()
+    if p.expect(.OpenBrace) || open {
+        p.list(.Block)
+        p.need(.CloseBrace)
+        p.close(m, .Block)
+        if p.kind == .Equals {
+            p.error(p.start)
+            p.next()
+        }
+    } else { p.close(m, .Block) }
+}
+
+fn Parser.function_block(mut p: Parser, flow: Flow, open: bool) {
+    let saved = p.context
+    p.context.yields = flow.yields
+    p.context.awaits = flow.awaits
+    p.context.decorated = false
+    p.block(open)
+    p.context = saved
+}
+
+// Everything after a function's name. Overloads and ambient functions have no body.
+// A member of a type may end with a comma instead of a semicolon.
+fn Parser.function_rest(mut p: Parser, m: Mark, flow: Flow, typed: bool, kind: Kind) {
+    p.type_parameters()
+    let parameters = p.parameters(.Parameters, flow)
+    if p.take(.Colon) { p.return_type() }
+    if p.kind == .OpenBrace || kind == .FunctionExpression || !((typed && p.take(.Comma)) || p.take_semicolon()) { p.function_block(flow, false) }
+    p.close_function(m, kind, parameters)
+}
+
+fn Parser.accessor(mut p: Parser, m: Mark, typed: bool) {
+    p.property_name()
+    p.function_rest(m, Flow {}, typed, .AccessorDeclaration)
+}
+
+fn Parser.binding(mut p: Parser) {
+    let m = p.mark()
+    if !(p.kind is .OpenBrace | .OpenBracket) { return p.identifier(is_binding(p.kind)) }
+    let object = p.kind == .OpenBrace
+    p.next()
+    let saved = p.context
+    p.context.no_in = false
+    let _ = p.delimited(if object { .ObjectBinding } else { .ArrayBinding })
+    p.context = saved
+    p.need(if object { .CloseBrace } else { .CloseBracket })
+    p.close(m, if object { .ObjectBinding } else { .ArrayBinding })
+}
+
+fn Parser.object_binding(mut p: Parser) {
+    let m = p.mark()
+    let _ = p.take_leaf(.Dots)
+    let short = is_binding(p.kind)
+    p.property_name()
+    if !short || p.kind == .Colon {
+        p.role(.Property)
+        p.need(.Colon)
+        p.binding()
+        p.role(.Name)
+    }
+    let _ = p.initializer()
+    p.close(m, .BindingElement)
+}
+
+fn Parser.array_binding(mut p: Parser) {
+    let m = p.mark()
+    if p.kind == .Comma { return p.close(m, .Other) }
+    let _ = p.take_leaf(.Dots)
+    p.binding()
+    p.role(.Name)
+    let _ = p.initializer()
+    p.close(m, .BindingElement)
+}
+
+fn Parser.variable(mut p: Parser, assertion: bool) {
+    let m = p.mark()
+    p.binding()
+    p.role(.Name)
+    if assertion && p.top_kind() == .Name && !p.newline { let _ = p.take_leaf(.Bang) }
+    let _ = p.annotation()
+    if !(p.kind is .In | .Of) { let _ = p.initializer() }
+    p.close(m, .Variable)
+}
+
+fn Parser.variables(mut p: Parser, loop_head: bool) {
+    let m = p.mark()
+    let kind = if p.kind == .Var { Kind.VarList } else { Kind.BlockList }
+    let _ = p.take(.Await)
+    p.next()
+    if !(p.kind == .Of && (p.look { q => q.next(); q.is_name(q.kind) && q.peek().kind == .CloseParen })) {
+        let saved = p.context
+        p.context.no_in = loop_head
+        let _ = p.delimited(if loop_head { .ForVariables } else { .Variables })
+        p.context = saved
+    }
+    p.close(m, kind)
+}
+
+fn Parser.declaration(mut p: Parser) {
+    let m = p.mark()
+    let modifiers = p.modifiers(.Declaration)
+    let saved = p.context
+    match if p.kind == .Await && !p.look(starts_await_using) { Kind.Unknown } else { p.kind } {
+        .Var | .Let | .Const | .Using | .Await => {
+            p.variables(false)
+            p.semicolon()
+            p.close(m, .Other)
+        },
+        .Function => {
+            p.next()
+            let generator = p.take_leaf(.Star)
+            if is_binding(p.kind) || !modifiers.default {
+                p.identifier(is_binding(p.kind))
+                p.role(.Name)
+            }
+            if modifiers.exported { p.context.awaits = true }
+            p.function_rest(m, Flow { yields: generator, awaits: modifiers.async }, false, .FunctionDeclaration)
+        },
+        .Class => p.class(m, modifiers.exported, .ClassDeclaration),
+        .Interface => {
+            p.next()
+            p.name()
+            p.role(.Name)
+            p.type_parameters()
+            p.heritage_clauses()
+            p.type_members()
+            p.close(m, .InterfaceDeclaration)
+        },
+        .Type => {
+            p.next()
+            p.name()
+            p.role(.Name)
+            p.type_parameters()
+            p.need(.Equals)
+            if p.kind == .Intrinsic && p.peek().kind != .Dot { p.leaf(.Intrinsic) } else { p.any_type() }
+            p.semicolon()
+            p.close(m, .TypeAlias)
+        },
+        .Enum => {
+            p.next()
+            p.name()
+            p.role(.Name)
+            p.context.yields = false
+            p.context.awaits = false
+            p.bracketed(.EnumMembers, .OpenBrace, .CloseBrace)
+            p.close(m, .EnumDeclaration)
+        },
+        .Global | .Module | .Namespace => p.module(m),
+        .Import => p.import(m),
+        .Export => p.export(m),
+        _ => {
+            p.error(p.full)
+            p.close(m, .Other)
+        },
+    }
+    p.context = saved
+}
+
+fn Parser.enum_member(mut p: Parser) {
+    let m = p.mark()
+    p.property_name()
+    let saved = p.context
+    p.context.no_in = false
+    let _ = p.initializer()
+    p.context = saved
+    p.close(m, .EnumMember)
+}
+
+fn Parser.class(mut p: Parser, m: Mark, exported: bool, kind: Kind) {
+    p.next()
+    if is_binding(p.kind) && !(p.kind == .Implements && is_word(p.peek().kind)) {
+        p.identifier(true)
+        p.role(.Name)
+    }
+    p.type_parameters()
+    let saved = p.context
+    if exported { p.context.awaits = true }
+    p.heritage_clauses()
+    if p.expect(.OpenBrace) {
+        p.list(.ClassMembers)
+        p.need(.CloseBrace)
+    }
+    p.context = saved
+    p.close(m, kind)
+}
+
+fn Parser.heritage_clauses(mut p: Parser) {
+    if p.kind is .Extends | .Implements { p.list(.HeritageClauses) }
+}
+
+fn Parser.heritage_clause(mut p: Parser) {
+    let m = p.mark()
+    p.next()
+    let _ = p.delimited(.Heritage)
+    p.close(m, .Other)
+}
+
+fn Parser.heritage(mut p: Parser) {
+    let m = p.mark()
+    p.left_side()
+    if p.top_kind() == .Instantiation { return }
+    if p.kind == .Less { p.bracketed(.TypeArguments, .Less, .Greater) }
+    p.close(m, .Instantiation)
+}
+
+// class C extends {} { }: the first pair of braces is an object only if more header follows.
+fn starts_heritage_object(mut p: Parser) -> bool {
+    p.next()
+    p.kind != .CloseBrace || p.peek().kind is .Comma | .OpenBrace | .Extends | .Implements
+}
+
+fn starts_class_member(mut p: Parser) -> bool {
+    if p.kind == .At { return true }
+    let word = Kind.End
+    while is_modifier(p.kind) {
+        word = p.kind
+        if word is .Public | .Private | .Protected | .Readonly | .Override | .Static | .Accessor { return true }
+        p.next()
+    }
+    if p.kind == .Star { return true }
+    if is_property(p.kind) {
+        word = p.kind
+        p.next()
+    }
+    if p.kind == .OpenBracket { return true }
+    if word == .End { return false }
+    // A keyword alone could begin a statement after a missing brace.
+    word is .Name | .PrivateName | .Str | .Number | .Get | .Set || p.kind is .OpenParen | .Less | .Bang | .Colon | .Equals | .Question || p.can_end()
+}
+
+fn Parser.class_member(mut p: Parser) {
+    let m = p.mark()
+    if p.take(.Semicolon) { return p.close(m, .Other) }
+    let modifiers = p.modifiers(.ClassMember)
+    if p.kind == .Static && p.peek().kind == .OpenBrace {
+        p.next()
+        let saved = p.context
+        p.context.yields = false
+        p.context.awaits = true
+        p.block(false)
+        p.context = saved
+        return p.close(m, .Other)
+    }
+    if p.take_accessor() { return p.accessor(m, false) }
+    if p.kind == .Constructor || (p.kind == .Str && p.peek().kind == .OpenParen && p.text[p.start..p.end] is "'constructor'" | "\"constructor\"") {
+        p.next()
+        return p.function_rest(m, Flow {}, false, .Signature)
+    }
+    if p.kind == .OpenBracket && p.look(starts_index_signature) { return p.index_signature(m) }
+    let named = is_property(p.kind) || p.kind is .Star | .OpenBracket
+    let generator = p.take_leaf(.Star)
+    if named { p.property_name() } else {
+        p.error(p.full)
+        p.missing()
+        p.role(.Name)
+    }
+    let optional = named && p.take_leaf(.Question)
+    if generator || (named && p.kind is .OpenParen | .Less) { return p.function_rest(m, Flow { yields: generator, awaits: modifiers.async }, false, .Method) }
+    if !optional && !p.newline { let _ = p.take_leaf(.Bang) }
+    let _ = p.annotation()
+    let saved = p.context
+    p.context.yields = false
+    p.context.awaits = false
+    p.context.no_in = false
+    let _ = p.initializer()
+    p.context = saved
+    if p.kind == .OpenParen {
+        p.error(p.start)
+        p.next()
+    } else if (p.kind == .At && !p.newline) || !p.take_semicolon() { p.error(p.start) }
+    p.close(m, .Property)
+}
+
+fn Parser.module_block(mut p: Parser) {
+    let m = p.mark()
+    if p.expect(.OpenBrace) {
+        p.list(.Block)
+        p.need(.CloseBrace)
+    }
+    p.close(m, .ModuleBlock)
+}
+
+fn Parser.module(mut p: Parser, m: Mark) {
+    let ambient = p.kind == .Global || (p.kind == .Module && p.peek().kind == .Str)
+    if p.kind != .Global { p.next() }
+    if ambient {
+        if p.kind == .Str { p.leaf(.Str) } else { p.name() }
+        if p.kind == .OpenBrace { p.module_block() } else { p.semicolon() }
+    } else {
+        p.name()
+        p.module_rest()
+    }
+    p.close(m, .Other)
+}
+
+// namespace A.B.C { } nests a namespace for each dot.
+fn Parser.module_rest(mut p: Parser) {
+    if !p.take(.Dot) { return p.module_block() }
+    let m = p.mark()
+    p.word()
+    p.module_rest()
+    p.close(m, .Other)
+}
+
+fn Parser.last_word(p: Parser, depth: u64) -> view str {
+    let n = p.nodes[p.stack[p.stack.len() - 1 - depth]]
+    if n.kind == .Name { p.text[n.start..n.end] } else { "" }
+}
+
+fn Parser.import(mut p: Parser, m: Mark) {
+    p.next()
+    let clause = p.mark()
+    let named = p.is_name(p.kind)
+    if named { p.name() }
+    let typed = named && p.last_word(0) == "type" && (p.kind != .From || p.peek().kind is .From | .Equals) && (p.is_name(p.kind) || p.kind is .Star | .OpenBrace)
+    let deferred = named && !typed && p.last_word(0) == "defer" &&
+        (if p.kind == .From { p.peek().kind != .Str } else { !(p.kind is .Comma | .Equals) })
+    if typed || deferred {
+        p.drop_node(0)
+        named = p.is_name(p.kind)
+        if named { p.name() }
+    }
+    if named { p.role(.Name) }
+    if named && !deferred && !(p.kind is .Comma | .From) {
+        p.need(.Equals)
+        if p.kind == .Require && p.peek().kind == .OpenParen {
+            let inner = p.mark()
+            p.next()
+            p.next()
+            p.module_name()
+            p.need(.CloseParen)
+            p.close(inner, .Other)
+        } else { p.entity_name(false) }
+        p.semicolon()
+        return p.close(m, .ImportEquals)
+    }
+    if named || p.kind is .Star | .OpenBrace {
+        if !named || p.take(.Comma) {
+            let inner = p.mark()
+            if p.take(.Star) {
+                p.need(.As)
+                p.name()
+                p.role(.Name)
+                p.close(inner, .NamespaceImport)
+            } else {
+                p.bracketed(.Imports, .OpenBrace, .CloseBrace)
+                p.close(inner, .Other)
+            }
+        }
+        p.close(clause, .ImportClause)
+        p.need(.From)
+    }
+    p.module_name()
+    if p.kind == .With || (p.kind == .Assert && !p.newline) { p.with_attributes() }
+    p.semicolon()
+    p.close(m, .ImportDeclaration)
+}
+
+fn Parser.module_name(mut p: Parser) {
+    if p.kind == .Str { p.leaf(.Str) } else { p.expression() }
+}
+
+fn Parser.with_attributes(mut p: Parser) {
+    p.next()
+    p.import_attributes()
+}
+
+fn Parser.import_attributes(mut p: Parser) {
+    let m = p.mark()
+    p.bracketed(.Attributes, .OpenBrace, .CloseBrace)
+    p.close(m, .Other)
+}
+
+fn Parser.import_attribute(mut p: Parser) {
+    let m = p.mark()
+    if p.kind == .Str { p.leaf(.Str) } else { p.word() }
+    p.need(.Colon)
+    p.assignment(true)
+    p.close(m, .Other)
+}
+
+fn Parser.export_name(mut p: Parser) {
+    if p.kind == .Str { p.leaf(.Str) } else { p.word() }
+}
+
+// { type }, { type as }, { type as as } and { type as as as } each mean something different.
+fn Parser.specifier(mut p: Parser, kind: Kind) {
+    let m = p.mark()
+    p.export_name()
+    let renames = true
+    if p.last_word(0) == "type" {
+        let typed = false
+        if p.kind == .As {
+            renames = false
+            p.word()
+            let named = p.kind == .Str || is_word(p.kind)
+            if p.kind == .As {
+                p.word()
+                let more = p.kind == .Str || is_word(p.kind)
+                p.drop_node(if more { 0 } else { 1 })
+                if more { p.export_name() }
+                typed = more
+            } else if named {
+                p.drop_node(0)
+                p.export_name()
+            } else { typed = true }
+        } else if p.kind == .Str || is_word(p.kind) {
+            typed = true
+            p.export_name()
+        }
+        if typed { p.drop_node(p.stack.len() - 1 - m.base) }
+    }
+    if renames && p.take(.As) { p.export_name() }
+    if kind == .ImportSpecifier && p.top_kind() == .Str {
+        let at = p.nodes[p.top()].pos
+        p.drop_node(0)
+        p.push(Node { kind: .Name, pos: at, end: at, start: at })
+    }
+    p.role(.Name)
+    p.close(m, kind)
+}
+
+fn Parser.export(mut p: Parser, m: Mark) {
+    p.next()
+    p.context.awaits = true
+    if p.take(.As) {
+        p.need(.Namespace)
+        p.name()
+        p.semicolon()
+        return p.close(m, .Other)
+    }
+    if p.kind is .Default | .Equals {
+        p.next()
+        p.assignment(true)
+        p.semicolon()
+        return p.close(m, .Other)
+    }
+    let _ = p.take(.Type)
+    let inner = p.mark()
+    let all = p.take(.Star)
+    if all {
+        if p.take(.As) {
+            p.export_name()
+            p.close(inner, .Other)
+        }
+    } else {
+        p.bracketed(.Exports, .OpenBrace, .CloseBrace)
+        p.close(inner, .Other)
+    }
+    let from = all || p.kind == .From || (p.kind == .Str && !p.newline)
+    if from {
+        p.need(.From)
+        p.module_name()
+        if p.kind is .With | .Assert && !p.newline { p.with_attributes() }
+    }
+    p.semicolon()
+    p.close(m, if from { .ExportFrom } else { .Other })
+}
