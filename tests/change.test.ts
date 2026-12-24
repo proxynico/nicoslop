@@ -252,12 +252,14 @@ for (const line of ['export as namespace Lib;', 'const mod = import.source("./m"
 }
 // A module can still use `await` as the name of a parameter or type.
 for (const head of ['export const total = (await: unknown, rows: number[]): await is string => {', 'export const o = { total(await: unknown, rows: number[]): await is string {',
-  'export const total = (await: number, rows: number[], first = await) => {', 'export default [function (await: number, rows: number[], first = await) {',
+  'export const total = (await: number, rows: number[], first = await) => {', 'export const total = [function (await: number, x = await) { return x; }, (await: number, rows: number[]) => {',
   'export function total<await>(rows: number[]) {', 'import "x";\nfunction total<await>(await: number, rows: number[], first = await) {',
   'export {}; class A { first(x = await) {} total(@dec((await: T) => await) rows: number[]) {']) {
   const named = source.replace(/.*/, head);
   copy(head, named, named.replace(/\bawait\b/g, 'item').replaceAll('rows', 'entries'), 6, 'nearly_identical');
 }
+const guess = source.replace(/.*/, 'export {}; const r = await / 1; const z = /; 1 ? ({ a }): b\n{ class A { total(@dec(1) rows: number[]) {');
+copy('a guess given up at a decorated parameter', guess, guess.replaceAll('rows', 'entries'), 7, 'nearly_identical');
 copy('statements read twice', 'import a from "a";\nawait@ a();\n' + source, 'export {};', 0, 'none');
 
 test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {

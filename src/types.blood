@@ -373,26 +373,14 @@ fn Parser.parameter_list(mut p: Parser, list: List, flow: Flow) -> bool {
     whole
 }
 
-// A parameter's decorators run outside its function, where `await` can be an operator. As TypeScript does, keep the
-// first reading of one that doesn't use it there, so that a function inside the decorator may still name a parameter `await`.
-fn Parser.kept_parameter(mut p: Parser) -> bool {
-    for id in p.decorated {
-        let n = p.nodes[id]
-        if n.pos != p.full || p.loose_await(id) { continue }
-        p.stack.push(id)
-        p.set(lex(p.text, n.end, p.jsx), n.end)
-        return true
-    }
-    false
-}
-
+// A parameter's decorators run outside its function, where `await` can be an operator. As in TypeScript, a second reading
+// for `await` changes only decorators that use it there, so a function inside one may still name a parameter `await`.
 fn Parser.parameter(mut p: Parser, tentative: bool) -> bool {
     let m = p.mark()
     let decorated = p.kind == .At
-    if decorated && p.kept_parameter() { return true }
     let errors = p.errors
     let saved = p.context
-    p.context.awaits = p.outer_await
+    p.context.awaits = p.outer_await && !(p.decorated.any { id => p.nodes[id].pos == m.pos })
     let modifiers = p.modifiers(.Declaration)
     p.context = saved
     if p.kind == .This {
@@ -411,7 +399,7 @@ fn Parser.parameter(mut p: Parser, tentative: bool) -> bool {
         if p.initializer() { decorated = false }
     }
     p.close(m, .Parameter)
-    if decorated && p.errors == errors { p.decorated.push(p.top()) }
+    if decorated && !p.outer_await && p.errors == errors && !p.loose_await(p.top()) { p.decorated.push(p.top()) }
     true
 }
 

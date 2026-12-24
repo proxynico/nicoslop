@@ -29,7 +29,7 @@ struct Flow { yields: bool = false, awaits: bool = false, exported: bool = false
 enum Modified { Declaration, ClassMember, TypeMember, TypeParameter }
 
 @derive(Copy)
-struct Save { token: Lex, full: u64, nodes: u64, stack: u64, decorated: u64, errors: u64, error_at: u64 }
+struct Save { token: Lex, full: u64, nodes: u64, stack: u64, errors: u64, error_at: u64 }
 
 // TypeScript's own grammar and error recovery, so a copy found by reading a
 // finished file is also found in a draft that doesn't parse. A finished node waits
@@ -41,7 +41,7 @@ struct Parser {
     nodes: Vec<Node>, stack: Vec<u64>, lists: Vec<List>, context: Context,
     outer_await: bool = false, errors: u64 = 0, error_at: u64 = 0,
     not_arrow: Set<u64>, await_name: bool = false, import_meta: bool = false,
-    // Parameters with decorators, which a second reading for `await` keeps.
+    // Parameters whose decorators a second reading for `await` reads as the first did.
     decorated: Vec<u64> = []
 }
 
@@ -74,14 +74,14 @@ fn Parser.next(mut p: Parser) { p.set(p.peek(), p.end) }
 
 fn Parser.save(p: Parser) -> Save {
     let token = Lex { kind: p.kind, start: p.start, end: p.end, newline: p.newline }
-    Save { token, full: p.full, nodes: p.nodes.len(), stack: p.stack.len(), decorated: p.decorated.len(), errors: p.errors, error_at: p.error_at }
+    Save { token, full: p.full, nodes: p.nodes.len(), stack: p.stack.len(), errors: p.errors, error_at: p.error_at }
 }
 
 fn Parser.restore(mut p: Parser, s: Save) {
     p.set(s.token, s.full)
     p.nodes.truncate(s.nodes)
     p.stack.truncate(s.stack)
-    p.decorated.truncate(s.decorated)
+    while p.decorated.len() > 0 && p.decorated[p.decorated.len() - 1] >= s.nodes { p.decorated.truncate(p.decorated.len() - 1) }
     p.errors = s.errors
     p.error_at = s.error_at
 }
