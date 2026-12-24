@@ -1,0 +1,268 @@
+namespace nicoslop
+
+struct Norm { fixed: str, local: bool, code: bool }
+
+// A list of whole items to compare, each a range of tokens.
+@derive(Copy)
+struct Item { start: u64, end: u64 }
+
+// `await` outside a function is an operator only in a module, which isn't known until the whole file is read.
+// As in TypeScript, types and nested functions never count, but methods do.
+fn Parser.loose_await(p: Parser, id: u64) -> bool {
+    let n = p.nodes[id]
+    if n.kind == .Name { return !(n.role is .Name | .Property) && n.end > n.start && identifier_name(p.text[n.start..n.end]) == "await" }
+    if n.role == .Type || n.kind is .FunctionExpression | .ArrowFunction | .Signature | .TypeParameter | .ModuleDeclaration | .EnumDeclaration | .InterfaceDeclaration
+        | .TypeAlias | .ImportDeclaration | .ImportEquals | .ExportFrom | .ExportLocal | .NoDeclaration { return false }
+    let runs = n.kind is .FunctionDeclaration | .Method | .AccessorDeclaration
+    let found = false
+    let child = n.child
+    while child != 0 {
+        let kind = p.nodes[child].kind
+        if kind == .Declare && n.kind is .FunctionDeclaration | .ClassDeclaration | .Other { return false }
+        if runs && kind == .Block { return found }
+        if kind != .FunctionDeclaration && p.loose_await(child) { found = true }
+        child = p.nodes[child].next
+    }
+    // A function without a body is only a type.
+    found && !runs
+}
+
+fn Parser.is_module(p: Parser) -> bool {
+    if p.import_meta { return true }
+    for id in p.stack {
+        let n = p.nodes[id]
+        if n.kind is .ImportDeclaration | .ExportFrom | .ExportLocal { return true }
+        // `export as namespace N`, or an `export` with nothing to export, doesn't make a file a module.
+        if n.kind == .NoDeclaration { continue }
+        let child = n.child
+        while child != 0 {
+            if p.nodes[child].kind is .Export | .ExternalModule { return true }
+            child = p.nodes[child].next
+        }
+    }
+    false
+}
+
+fn Parser.settled(p: Parser, statements: Vec<u64>, from: u64) -> u64 {
+    let i = from
+    while i < statements.len() && p.loose_await(statements[i]) { i += 1 }
+    i
+}
+
+fn Parser.reread_await(mut p: Parser) {
+    let statements = p.stack.clone()
+    p.stack.truncate(0)
+    let i = 0u64
+    while i < statements.len() {
+        let id = statements[i]
+        if !p.loose_await(id) {
+            p.stack.push(id)
+            i += 1
+            continue
+        }
+        i = p.settled(statements, i)
+        p.context.awaits = true
+        let from = p.nodes[id].pos
+        p.set(lex(p.text, from, p.jsx), from)
+        while p.kind != .End {
+            let at = p.full
+            let _ = p.element(.Source)
+            if at == p.full { p.next() }
+            if i == statements.len() { continue }
+            // Stop once the new statements line up with one that needs no rereading.
+            let end = p.nodes[p.top()].end
+            let next = p.nodes[statements[i]].pos
+            if end == next { break }
+            if end > next { i = p.settled(statements, i + 1) }
+        }
+        // Broken code can be reread to the end, which leaves no statement to keep.
+        if p.kind == .End { i = statements.len() }
+        p.context.awaits = false
+    }
+}
+
+// The root is the last node and is nobody's child.
+priv fn parse(text: str, jsx: bool, script: bool) -> Parser {
+    let empty = Node { kind: .Other, pos: 0, end: 0 }
+    let p = Parser {
+        text: text.clone(), jsx, script, kind: .End, start: 0, end: 0, newline: false, full: 0,
+        nodes: [empty], stack: [], lists: [], context: Context {}, not_arrow: Set.new()
+    }
+    p.next()
+    p.list(.Source)
+    // A function's own `await` doesn't start a reread, though one that starts elsewhere includes it.
+    if p.await_name && p.is_module() && (p.stack.any { id => p.nodes[id].kind != .FunctionDeclaration && p.loose_await(id) }) { p.reread_await() }
+    p.full = text.len()
+    p.close(Mark { pos: 0, base: 0 }, .SourceFile)
+    p
+}
+
+// Parents come before their children, and siblings in source order.
+fn Parser.order(p: Parser) -> Vec<u64> {
+    let root = p.top()
+    let order: Vec<u64> = Vec.with_capacity(p.nodes.len())
+    let id = root
+    while true {
+        order.push(id)
+        if p.nodes[id].child != 0 {
+            id = p.nodes[id].child
+            continue
+        }
+        while id != root && p.nodes[id].next == 0 { id = p.nodes[id].parent }
+        if id == root { break }
+        id = p.nodes[id].next
+    }
+    order
+}
+
+struct Reading { tokens: Vec<Token>, norms: Vec<Norm>, ranges: Vec<Item> }
+
+fn Reading.token(mut r: Reading, p: Parser, b: Bindings, assumed: Set<str>, leaf: Node) {
+    let raw: view str = p.text[leaf.start..leaf.end]
+    let kind = leaf.kind
+    if raw.is_empty() || kind is .JsxSpace | .End { return }
+    let owner = p.nodes[leaf.parent].kind
+    let quoted = kind is .Str | .Template | .TemplateHead | .TemplateMiddle | .TemplateTail
+    let named = kind is .Name | .PrivateName
+    let local = false
+    let fixed = if quoted && owner != .JsxAttribute { r"$str" } else if kind == .Number { r"$num" } else if kind == .Regex { r"$re" }
+        else if kind == .Name && !p.is_fixed(leaf) {
+            let name = identifier_name(raw)
+            local = b.is_local(assumed, name, leaf)
+            if local { name } else { raw.to_owned() }
+        } else { raw.to_owned() }
+    let joined = owner is .Binary | .Conditional
+    // A table of keys and values has nothing to run, so it can't be a copy of code.
+    let code = !(owner == .PropertyAssignment && leaf.role == .Name) &&
+        (named || joined || owner == .ArrowFunction || (is_word(kind) && !(kind is .True | .False | .Null)))
+    let content = quoted || named || kind is .JsxText | .Number | .Regex
+    r.tokens.push(Token {
+        start: leaf.start, end: leaf.end, operation: joined || owner == .IfStatement,
+        kind: if local { LOCAL } else if content { CONTENT } else { SYNTAX }
+    })
+    r.norms.push(Norm { fixed: move fixed, local, code })
+}
+
+// Punctuation and keywords aren't nodes, so read them from the text between a node's children.
+fn Reading.between(mut r: Reading, p: Parser, b: Bindings, assumed: Set<str>, parent: u64, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let t = lex(p.text, at, false)
+        if t.end <= to { r.token(p, b, assumed, Node { kind: t.kind, pos: at, end: t.end, start: t.start, parent }) }
+        if t.end <= at { return }
+        at = t.end
+    }
+}
+
+fn read(p: Parser, b: Bindings, assumed: Set<str>) -> Reading {
+    let r = Reading { tokens: [], norms: [], ranges: Vec.filled(p.nodes.len(), Item { start: 0, end: 0 }) }
+    let root = p.top()
+    let id = root
+    while true {
+        let n = p.nodes[id]
+        r.ranges[id].start = r.tokens.len()
+        if n.kind < .Other { r.token(p, b, assumed, n) }
+        else if !(n.kind is .JsDoc | .JsDocOptional | .JsDocFunction) {
+            if n.child != 0 {
+                r.between(p, b, assumed, id, n.pos, p.nodes[n.child].pos)
+                id = n.child
+                continue
+            }
+            r.between(p, b, assumed, id, n.pos, n.end)
+        }
+        while true {
+            r.ranges[id].end = r.tokens.len()
+            if id == root { return r }
+            let done = p.nodes[id]
+            let to = if done.next == 0 { p.nodes[done.parent].end } else { p.nodes[done.next].pos }
+            r.between(p, b, assumed, done.parent, done.end, to)
+            if done.next != 0 {
+                id = done.next
+                break
+            }
+            id = done.parent
+        }
+    }
+    r
+}
+
+fn Parser.lists_of(p: Parser, order: Vec<u64>, ranges: Vec<Item>) -> Vec<Vec<Item>> {
+    let lists: Vec<Vec<Item>> = []
+    for id in order {
+        let kind = p.nodes[id].kind
+        let markup = kind is .JsxElement | .JsxFragment
+        if !markup && !(kind is .SourceFile | .Block | .ModuleBlock | .CaseClause | .ClassDeclaration | .ClassExpression | .InterfaceDeclaration
+            | .TypeLiteral | .EnumDeclaration | .ObjectLiteral | .ArrayLiteral) { continue }
+        let group: Vec<Item> = []
+        let child = p.nodes[id].child
+        while child != 0 {
+            let n = p.nodes[child]
+            // Imports aren't code to share, so statements on either side of one aren't adjacent.
+            if n.kind is .ImportDeclaration | .ImportEquals | .ExportFrom {
+                if !group.is_empty() { lists.push(std.mem.take(mut group)) }
+            } else if if markup { !(n.kind is .JsxSpace | .JsxOpening | .JsxOpeningFragment | .JsxClosing) } else { n.role == .Item } {
+                group.push(ranges[child])
+            }
+            child = n.next
+        }
+        if !group.is_empty() { lists.push(move group) }
+    }
+    lists
+}
+
+// A local's number is scoped to this window, in order of first appearance.
+fn window_hash(norms: Vec<Norm>, start: u64, end: u64) -> u64 {
+    let names: Map<str, u64> = Map.new()
+    let bytes = std.bytes.Bytes.new()
+    for i in start..end {
+        if i > start { bytes.push_byte(1) }
+        let n: view Norm = norms[i]
+        if n.local {
+            let id = names.lookup(n.fixed) ?? names.len()
+            if id == names.len() { names.insert(n.fixed.clone(), id) }
+            bytes.push_byte('$')
+            bytes.push_u64(id)
+        } else {
+            bytes.push_str(n.fixed)
+        }
+    }
+    std.hash.wyhash(bytes.view_of(), 0)
+}
+
+fn make_windows(lists: Vec<Vec<Item>>, norms: Vec<Norm>) -> Vec<Occ> {
+    let windows: Vec<Occ> = []
+    let code: Vec<u64> = [0]
+    for n in norms { code.push(code[code.len() - 1] + if n.code { 1 } else { 0 }) }
+    for list in 0..lists.len() {
+        let items: view Vec<Item> = lists[list]
+        let last = 0u64
+        for first in 0..items.len() {
+            let start = items[first].start
+            if last < first { last = first }
+            while last < items.len() && items[last].end < start + MIN_TOKENS { last += 1 }
+            if last >= items.len() { break }
+            let end = items[last].end
+            if code[start] != code[end] {
+                windows.push(Occ { list, first, last, start, end, norm: window_hash(norms, start, end) })
+            }
+        }
+    }
+    windows
+}
+
+fn scan_file(move source: Source, assumed: Set<str>) -> Scan {
+    let typed = source.path.ends_with(".ts") || source.path.ends_with(".mts") || source.path.ends_with(".cts")
+    let p = parse(source.text, !typed, !typed && !source.path.ends_with(".tsx"))
+    let order = p.order()
+    let b = p.bindings(order)
+    let r = read(p, b, assumed)
+    let result = Scan { path: source.path, text: "", lines: [0], tokens: r.tokens, windows: [], locals: [], top: [] }
+    result.windows = make_windows(p.lists_of(order, r.ranges), r.norms)
+    for name in b.scopes.keys_view() { result.locals.push(name.clone()) }
+    for name in b.top.items_view() { result.top.push(name.clone()) }
+    for i in 0..source.text.len() {
+        if source.text.byte(i) == '\n' { result.lines.push(i + 1) }
+    }
+    result.text = source.text
+    result
+}

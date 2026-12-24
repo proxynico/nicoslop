@@ -1,0 +1,84 @@
+namespace nicoslop
+
+@derive(Copy)
+struct Extent { pos: u64, end: u64 }
+
+// Where each local name can be used. A top-level name is usable everywhere, so it is no local.
+struct Bindings { top: Set<str>, scopes: Map<str, Vec<Extent>> }
+
+fn Parser.named(p: Parser, id: u64, role: Role) -> u64 {
+    let child = p.nodes[id].child
+    while child != 0 && p.nodes[child].role != role { child = p.nodes[child].next }
+    child
+}
+
+fn is_function(kind: Kind) -> bool {
+    kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .Method | .AccessorDeclaration | .Signature | .FunctionType | .JsDocFunction
+}
+
+// Parameters are visible from the opening parenthesis: a computed method name runs outside them.
+fn Parser.scope(p: Parser, id: u64) -> Option<Extent> {
+    let n = p.nodes[id]
+    let owner = p.nodes[n.parent]
+    if n.kind == .FunctionExpression { return .Some(Extent { pos: n.pos, end: n.end }) }
+    if n.kind == .TypeParameter {
+        if !is_function(owner.kind) { return .Some(Extent { pos: owner.pos, end: owner.end }) }
+        let first = owner.child
+        while p.nodes[first].kind != .TypeParameter { first = p.nodes[first].next }
+        return .Some(Extent { pos: p.nodes[first].pos, end: owner.end })
+    }
+    let hoisted = n.kind == .Variable && owner.kind == .VarList
+    let at = n.parent
+    while at != 0 {
+        let scope = p.nodes[at]
+        if is_function(scope.kind) { return .Some(Extent { pos: scope.start, end: scope.end }) }
+        if !hoisted && scope.kind is .Block | .ModuleBlock | .CaseBlock | .CatchClause | .Iteration { return .Some(Extent { pos: scope.pos, end: scope.end }) }
+        at = scope.parent
+    }
+    .None
+}
+
+fn Parser.bind(p: Parser, name: u64, scope: Option<Extent>, mut b: Bindings) {
+    let n = p.nodes[name]
+    if n.kind == .Name && n.end > n.start {
+        let word = identifier_name(p.text[n.start..n.end])
+        if scope is .Some(extent) { b.scopes.push_entry(move word, extent) } else { let _ = b.top.insert(move word) }
+    } else if n.kind is .ObjectBinding | .ArrayBinding {
+        let element = n.child
+        while element != 0 {
+            let inner = p.named(element, .Name)
+            if inner != 0 { p.bind(inner, scope, mut b) }
+            element = p.nodes[element].next
+        }
+    }
+}
+
+fn Parser.bindings(p: Parser, order: Vec<u64>) -> Bindings {
+    let b = Bindings { top: Set.new(), scopes: Map.new() }
+    for id in order {
+        let kind = p.nodes[id].kind
+        let imported = kind is .ImportClause | .NamespaceImport | .ImportSpecifier | .ImportEquals
+        if !imported && !(kind is .Parameter | .Variable | .TypeParameter | .FunctionDeclaration | .FunctionExpression
+            | .ClassDeclaration | .InterfaceDeclaration | .TypeAlias | .EnumDeclaration) { continue }
+        let name = p.named(id, .Name)
+        if name != 0 { p.bind(name, if imported { .None } else { p.scope(id) }, mut b) }
+    }
+    b
+}
+
+fn Bindings.is_local(b: Bindings, assumed: Set<str>, name: str, at: Node) -> bool {
+    if assumed.contains_str(name) && !b.top.contains_str(name) { return true }
+    let .Some(scopes) = b.scopes.get_view_str(name) else { return false }
+    scopes.any { scope => scope.pos <= at.pos && at.end <= scope.end }
+}
+
+// A property, key, tag or type name keeps its spelling, because changing it changes what the code means.
+fn Parser.is_fixed(p: Parser, n: Node) -> bool {
+    let owner = p.nodes[n.parent]
+    match owner.kind {
+        .PropertyAccess | .PropertyAssignment | .Property | .Method | .AccessorDeclaration | .EnumMember => n.role == .Name,
+        .BindingElement => n.role == .Property || (p.nodes[owner.parent].kind == .ObjectBinding && p.named(n.parent, .Property) == 0),
+        .QualifiedName | .Shorthand | .JsxOpening | .JsxSelfClosing | .JsxClosing | .JsxAttribute | .TypeReference | .Instantiation | .ImportSpecifier | .ExportSpecifier => true,
+        _ => false,
+    }
+}

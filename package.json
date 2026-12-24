@@ -1,19 +1,12 @@
 {
   "name": "nicoslop",
-  "type": "module",
   "private": true,
   "bin": {
-    "nicoslop": "src/cli.ts"
+    "nicoslop": "dist/nicoslop"
   },
   "scripts": {
-    "postinstall": "bun build node_modules/typescript/lib/typescript.js --target=bun --format=cjs --bytecode --outdir=node_modules/.cache/nicoslop",
-    "typecheck": "tsc --noEmit",
-    "check": "bun run typecheck && bun test"
-  },
-  "dependencies": {
-    "typescript": "^6"
-  },
-  "devDependencies": {
-    "@types/bun": "^1.4.4"
+    "postinstall": "bun run build",
+    "build": "blood build --release -o dist/nicoslop",
+    "check": "blood check && blood lint && blood test && bun run build && bun test"
   }
 }

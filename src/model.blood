@@ -1,0 +1,70 @@
+namespace nicoslop
+
+const MIN_TOKENS: u64 = 60
+const MIN_LINES: u64 = 5
+const MIN_LOOSE_LINES: u64 = 8
+const SYNTAX: u8 = 0
+const CONTENT: u8 = 1
+const LOCAL: u8 = 2
+
+struct Source { path: str, text: str }
+
+@derive(Copy, bind.Pack)
+struct Token { start: u64, end: u64, kind: u8, operation: bool }
+
+@derive(Copy, bind.Pack)
+struct Occ { file: u64 = 0, list: u64, first: u64, last: u64, start: u64, end: u64, norm: u64 = 0 }
+
+@derive(bind.Pack)
+struct Scan {
+    path: str, text: str, tokens: Vec<Token>, windows: Vec<Occ>, lines: Vec<u64>,
+    locals: Vec<str>, top: Vec<str>
+}
+
+@derive(Copy)
+struct Place { file: u64, first: u64, last: u64, start: u64, end: u64 }
+
+struct Cluster { kind: str, lines: u64, places: Vec<Place> }
+
+fn line_of(s: Scan, pos: u64) -> u64 {
+    let lo = 0u64
+    let hi = s.lines.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.lines[mid] <= pos { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn token_text(s: Scan, i: u64) -> view str {
+    let t = s.tokens[i]
+    s.text[t.start..t.end]
+}
+
+fn place_of(scans: Vec<Scan>, o: Occ) -> Place {
+    let s: view Scan = scans[o.file]
+    Place { file: o.file, start: o.start, end: o.end, first: line_of(s, s.tokens[o.start].start), last: line_of(s, s.tokens[o.end - 1].end - 1) }
+}
+
+struct Problem { message: str }
+struct Report { text: str, json: str, found: bool }
+fn quote(text: str) -> str { std.json.encode(text) }
+fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { return "1 $one" }
+    let digits = "$n"
+    let result = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { result.push(",") }
+        result.push(digits[i..i + 1])
+    }
+    "$result $many"
+}
+fn kind_name(kind: str) -> str { kind.replace("_", " ") }
+const LOOSE_HEADING: str = "Loosely similar copies: merge one only when the merged code is simpler than the copies."
+fn span_json(path: str, first: u64, last: u64) -> str {
+    "{\"path\":${quote(path)},\"startLine\":$first,\"endLine\":$last}"
+}
+fn location(path: str, first: u64, last: u64) -> str { "$path:$first-$last" }
+struct Change { old: str, path: str }
+@derive(Copy)
+struct Hunk { old_start: u64, old_count: u64, new_start: u64, new_count: u64, code: bool }

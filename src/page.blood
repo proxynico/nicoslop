@@ -1,0 +1,252 @@
+namespace nicoslop
+
+struct PageRepo {
+    name: str, slug: str, total: u64, counts: Map<str, u64>, section: str
+}
+
+fn page_escape(s: view str) -> str {
+    let html = ""
+    let start = 0u64
+    for i in 0..s.len() {
+        let entity = match s.byte(i) {
+            38 => "&amp;",
+            60 => "&lt;",
+            62 => "&gt;",
+            34 => "&quot;",
+            _ => continue,
+        }
+        html.push(s[start..i])
+        html.push(entity)
+        start = i + 1
+    }
+    html.push(s[start..s.len()])
+    html
+}
+
+// A repeated name gets _2 and on. Neither names nor group anchors contain underscores.
+fn page_slug(name: str, mut used: Set<str>) -> str {
+    let base = ""
+    for i in 0..name.len() {
+        let b = std.text.ascii_lower(name.byte(i))
+        if b < 128 && std.text.is_ascii_alnum(b) {
+            std.text.push_byte(mut base, b)
+        } else if !base.ends_with("-") {
+            base.push("-")
+        }
+    }
+    let slug = base.clone()
+    let n = 2u64
+    while used.contains(slug) {
+        slug = "${base}_$n"
+        n += 1
+    }
+    let _ = used.insert(slug.clone())
+    slug
+}
+
+// GitHub needs each path component encoded independently.
+fn page_path(path: str) -> str {
+    let result = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 128 && (std.text.is_ascii_alnum(b) || "/-_.!~*'()".contains(path[i..i + 1])) {
+            std.text.push_byte(mut result, b)
+        } else {
+            result.push("%")
+            std.text.push_hex_u64_upper(mut result, b.to_u64(), 2)
+        }
+    }
+    result
+}
+
+fn page_link(blob: str, path: str, p: Place) -> str {
+    let label = location(page_escape(path), p.first, p.last)
+    if blob.is_empty() { return label }
+    let href = "$blob/${page_path(path)}#L${p.first}-L${p.last}"
+    "<a href=\"$href\" target=\"_blank\" rel=\"noopener noreferrer\">$label</a>"
+}
+
+// The first copy shows the union of all differences. Loose copies may not align.
+fn page_differences(scans: Vec<Scan>, group: Cluster) -> Vec<Set<u64>> {
+    let marks: Vec<Set<u64>> = []
+    for _ in group.places { marks.push(Set.new()) }
+    if group.kind != "nearly_identical" { return marks }
+    let first = group.places[0]
+    for i in 1..group.places.len() {
+        let p = group.places[i]
+        if p.end - p.start != first.end - first.start { continue }
+        for k in 0..(p.end - p.start) {
+            if token_text(scans[p.file], p.start + k) != token_text(scans[first.file], first.start + k) {
+                let _ = marks[0].insert(k)
+                let _ = marks[i].insert(k)
+            }
+        }
+    }
+    marks
+}
+
+fn page_code(scan: Scan, p: Place, marks: Set<u64>) -> str {
+    let last = std.num.min(p.last, p.first + 19)
+    let pos = scan.lines[p.first - 1]
+    let end = if last < scan.lines.len() { scan.lines[last] - 1 } else { scan.text.len() }
+    let html = ""
+    for i in p.start..p.end {
+        let t = scan.tokens[i]
+        if t.end > end { break }
+        if !marks.contains(i - p.start) || t.start < pos { continue }
+        html.push(page_escape(scan.text[pos..t.start]))
+        html.push("<mark>${page_escape(token_text(scan, i))}</mark>")
+        pos = t.end
+    }
+    html.push(page_escape(scan.text[pos..end]))
+    let lines = html.split("\n")
+    let indent = html.len()
+    for line in lines {
+        if line.trim().is_empty() { continue }
+        let spaces = 0u64
+        while spaces < line.len() && line.byte(spaces) == 32 { spaces += 1 }
+        indent = std.num.min(indent, spaces)
+    }
+    let code = ""
+    for i in 0..lines.len() {
+        if i > 0 { code.push("\n") }
+        let line: view str = lines[i]
+        code.push(line[line.floor_char_boundary(std.num.min(indent, line.len()))..line.len()])
+    }
+    if p.last > last { code.push("<span class=\"more\">+${p.last - last} more lines</span>") }
+    code
+}
+
+fn page_groups(scans: Vec<Scan>, groups: Vec<Cluster>, slug: str, blob: str) -> str {
+    if groups.is_empty() { return "<p class=\"cap\">No copies.</p>" }
+    let tiles = "<div class=\"tiles\">"
+    let label = if groups.len() == 1 { "The group" } else { "All ${groups.len()} groups" }
+    let list = "<details class=\"list\"><summary>$label</summary>"
+    for i in 0..groups.len() {
+        let g: view Cluster = groups[i]
+        let number = i + 1
+        let id = "$slug-$number"
+        let kind = kind_name(g.kind)
+        let count = g.places.len()
+        let path = page_escape(scans[g.places[0].file].path)
+        tiles.push("<a class=\"tile ${g.kind}\" href=\"#$id\" title=\"$kind copy, ${g.lines} lines, $count places\">$number</a>")
+        list.push("<details class=\"grp\" id=\"$id\"><summary><span class=\"sq ${g.kind}\"></span><b>#$number $kind copy</b> · ${g.lines} lines · $count places<span class=\"first\">$path</span></summary><ol class=\"copies\">")
+        let marks = page_differences(scans, g)
+        for j in 0..count {
+            let p = g.places[j]
+            let scan: view Scan = scans[p.file]
+            let link = page_link(blob, scan.path, p)
+            list.push("<li><div class=\"where\">$link</div><pre><code>${page_code(scan, p, marks[j])}</code></pre></li>")
+        }
+        list.push("</ol></details>")
+    }
+    "$tiles</div>$list</details>"
+}
+
+fn page_repo(dir: str, mut used: Set<str>) -> PageRepo needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let root = repo_root(dir)?
+    let base = default_base(root)?
+    let rev = rev_parse(root, base)?
+    let files = snapshot(root, rev)?
+    let url = github_url(root)?
+    let raw = std.path.file_name(if url.is_empty() { root } else { url }) ?? ""
+    let name = page_escape(raw)
+    let slug = page_slug(raw, mut used)
+    let branch = page_escape(base.strip_prefix("origin/") ?? base.clone())
+    let blob = if url.is_empty() { "" } else { "${page_escape(url)}/blob/$rev" }
+    let scans = scan_sources(move files)
+    let groups = clusters(scans, .Report, Set.new())
+    let counts: Map<str, u64> = Map.new()
+    for g in groups {
+        let n = counts.get(g.kind) ?? 0
+        counts.insert(g.kind.clone(), n + 1)
+    }
+    let total = groups.len()
+    let body = page_groups(scans, groups, slug, blob)
+    let section = "<section id=\"$slug\"><h2>$name <span class=\"cnt\">$total</span></h2><p class=\"cap\">$branch at ${rev[0..7]}, ${scans.len()} files</p>$body</section>"
+    PageRepo { name, slug, total, counts, section }
+}
+
+fn render_page(repos: Vec<PageRepo>, day: std.time.Date) -> str {
+    let total = 0u64
+    let largest = 1u64
+    for repo in repos {
+        total += repo.total
+        largest = std.num.max(largest, repo.total)
+    }
+    let bars = ""
+    let sections = ""
+    let counts: Map<str, u64> = Map.new()
+    if repos.len() > 1 { bars.push("<ul>") }
+    for repo in repos {
+        sections.push(repo.section)
+        let track = ""
+        for kind in ["identical", "nearly_identical", "loosely_similar"] {
+            let n = repo.counts.get(kind) ?? 0
+            let prior = counts.get(kind) ?? 0
+            counts.insert(kind.clone(), prior + n)
+            let width = ""
+            std.text.push_f64_shortest_compact(mut width, n.to_f64() / largest.to_f64() * 100.0)
+            track.push("<span class=\"$kind\" style=\"width:$width%\"></span>")
+        }
+        if repos.len() > 1 {
+            bars.push("<li><a class=\"bar\" href=\"#${repo.slug}\"><span class=\"bn\">${repo.name}</span><span class=\"track\">$track</span><span class=\"bv\">${repo.total}</span></a></li>")
+        }
+    }
+    if repos.len() > 1 { bars.push("</ul>") }
+    let month = std.time.month_short(day.month)
+    let date = "${day.day.to_u64()} $month ${day.year}"
+    let title = if repos.len() == 1 { "Copied code in ${repos[0].name}" } else { "Copied code in ${repos.len()} repos" }
+    """
+    <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>$title</title><link rel="icon" href="https://files.sudx.io/icons/review.svg"><link rel="apple-touch-icon" href="https://files.sudx.io/icons/review-180.png"><style>
+    :root{--bg:#000;--fg:#fff;--mute:#8e8e93;--line:rgb(255 255 255 / 12%);--gray:#636366;--yellow:#ffd60a}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+    main{max-width:40rem;margin:0 auto;padding:18px 14px 40px}h1{font-size:22px;font-weight:600;margin:0 0 4px}.sub,.cap{font-size:12px;color:var(--mute);margin:0 0 12px}
+    h2{font-size:15px;font-weight:600;margin:28px 0 2px}.cnt{color:var(--mute);font-weight:400}a{color:inherit}
+    .nums{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:4px 0 16px}.n{font-size:26px;font-weight:600}.nl{font-size:11px;color:var(--mute)}
+    ul,ol{list-style:none;margin:0;padding:0}.bar{display:grid;grid-template-columns:9.5rem 1fr 2rem;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);font-size:13px;text-decoration:none}
+    .bn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.track{display:flex;height:10px}.bv{text-align:right}
+    .identical{background:var(--fg);color:#000}.nearly_identical{background:var(--gray);color:#fff}.loosely_similar{box-shadow:inset 0 0 0 1px var(--gray);color:var(--fg)}
+    .legend{font-size:11px;color:var(--mute);margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px 14px}.legend i{display:inline-block;width:8px;height:8px;margin-right:5px;vertical-align:middle}
+    .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(34px,1fr));gap:4px;margin:6px 0 10px}.tile{display:flex;align-items:center;justify-content:center;height:30px;border-radius:5px;font-size:12px;text-decoration:none}
+    .grp{border-bottom:1px solid var(--line);padding:6px 0}.grp summary{cursor:pointer;font-size:13px;list-style:none}.grp summary::-webkit-details-marker{display:none}
+    .sq{display:inline-block;width:8px;height:8px;margin-right:7px;vertical-align:1px}
+    .first{display:block;margin-left:15px;color:var(--mute);font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .copies li{margin:8px 0 0}.where{font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+    pre{margin:4px 0 0;padding:8px 10px;background:#111;border:1px solid var(--line);border-radius:8px;overflow-x:auto;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d1d1d6}
+    mark{background:rgb(255 214 10 / 25%);color:var(--yellow);border-radius:2px}.more{display:block;color:var(--mute);margin-top:2px}
+    details.list>summary{cursor:pointer;font-size:12px;color:var(--mute);margin:2px 0 4px}details.src{margin-top:28px;font-size:12px;color:var(--mute)}
+    @media(max-width:600px){pre{white-space:pre-wrap;overflow-wrap:anywhere}}
+    @media(pointer:coarse){.tiles{grid-template-columns:repeat(auto-fill,minmax(44px,1fr))}.tile{height:44px}.grp summary,details.list>summary{padding:12px 0}}
+    </style></head><body><main>
+    <h1>$title</h1>
+    <p class="sub">Each repo's default branch, $date. Tests and generated files left out.</p>
+    <div class="nums"><div><div class="n">$total</div><div class="nl">copy groups</div></div><div><div class="n">${counts.get("identical") ?? 0}</div><div class="nl">identical copies</div></div><div><div class="n">${counts.get("nearly_identical") ?? 0}</div><div class="nl">nearly identical copies</div></div><div><div class="n">${counts.get("loosely_similar") ?? 0}</div><div class="nl">loosely similar copies</div></div></div>
+    $bars
+    <div class="legend"><span><i class="identical"></i>identical copy</span><span><i class="nearly_identical"></i>nearly identical copy: names or values differ</span><span><i class="loosely_similar"></i>loosely similar copy: shares half its code, listed last; merge only when simpler</span><span><i style="background:rgb(255 214 10 / 45%)"></i>differs between copies</span></div>
+    $sections
+    <details class="src"><summary>Source</summary><p>nicoslop page, reading each repo's committed default branch (not its working tree), ranked by copied size times extra copies, loosely similar groups last. Links open the exact lines at that commit on GitHub.</p></details>
+    </main><script>
+    function openTarget(){var el=document.getElementById(location.hash.slice(1));if(!el||el.tagName!=='DETAILS')return;for(var d=el;d;d=d.parentElement)if(d.tagName==='DETAILS')d.open=true;el.scrollIntoView();}
+    window.addEventListener('hashchange',openTarget);openTarget();
+    document.addEventListener('click',function(e){var a=e.target.closest('a[href^="#"]');if(a&&a.hash===location.hash)openTarget();});
+    </script></body></html>
+    """
+}
+
+fn run_page(dirs: Vec<str>, out: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let repos: Vec<PageRepo> = []
+    let used: Set<str> = Set.new()
+    for dir in dirs { repos.push(page_repo(dir, mut used)?) }
+    let target = if out.is_empty() { std.path.join(std.sys.temp_dir(), "nicoslop/nicoslop-copies.html") } else { out.clone() }
+    try {
+        let path = std.sys.Fs.resolve(target)?
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let date = std.time.local(std.sys.Clock.wall())?
+        std.sys.write_text(path, render_page(repos, date.date))?
+        path
+    } catch {
+        std.sys.IoError { kind, path } => fail Problem { message: "cannot write $target: ${kind.message()} ($path)" }
+    }
+}

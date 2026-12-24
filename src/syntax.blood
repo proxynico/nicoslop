@@ -1,0 +1,473 @@
+namespace nicoslop
+
+// What a node is to its parent, where the parent's kind alone doesn't say.
+@derive(Copy, Eq)
+enum Role { None, Name, Property, Item, Type }
+
+// A node covers the whitespace and comments before it. Code missing from a draft
+// leaves an empty node. Node 0 stands for no node.
+@derive(Copy)
+struct Node {
+    kind: Kind, pos: u64, end: u64, role: Role = .None,
+    // Where a token's own text begins, or where a function's parameters do.
+    start: u64 = 0,
+    parent: u64 = 0, child: u64 = 0, next: u64 = 0
+}
+
+@derive(Copy)
+struct Mark { pos: u64, base: u64 }
+
+@derive(Copy)
+struct Context { no_in: bool = false, yields: bool = false, awaits: bool = false, decorated: bool = false, no_conditional: bool = false }
+
+// Whether a function makes `yield` and `await` operators. Exporting it makes `await` one in its parameters' decorators.
+@derive(Copy)
+struct Flow { yields: bool = false, awaits: bool = false, exported: bool = false }
+
+// What the modifiers belong to decides which of them can appear.
+@derive(Copy, Eq)
+enum Modified { Declaration, ClassMember, TypeMember, TypeParameter }
+
+@derive(Copy)
+struct Save { token: Lex, full: u64, nodes: u64, stack: u64, errors: u64, error_at: u64 }
+
+// TypeScript's own grammar and error recovery, so a copy found by reading a
+// finished file is also found in a draft that doesn't parse. A finished node waits
+// on the stack until the node that contains it closes over everything since its mark.
+struct Parser {
+    text: str, jsx: bool, script: bool,
+    // The current token, and the end of the one before it.
+    kind: Kind, start: u64, end: u64, newline: bool, full: u64,
+    nodes: Vec<Node>, stack: Vec<u64>, lists: Vec<List>, context: Context,
+    outer_await: bool = false, errors: u64 = 0, error_at: u64 = 0,
+    not_arrow: Set<u64>, await_name: bool = false, import_meta: bool = false,
+    // Parameters whose decorators a second reading for `await` reads as the first did.
+    decorated: Vec<u64> = []
+}
+
+fn is_word(kind: Kind) -> bool { kind >= .Name && kind <= .TypeWord }
+
+fn is_property(kind: Kind) -> bool { is_word(kind) || kind is .Str | .Number }
+
+// A word that can name a variable. Yield and await depend on the function around them.
+fn is_binding(kind: Kind) -> bool { kind == .Name || (kind > .With && kind <= .TypeWord) }
+
+fn is_modifier(kind: Kind) -> bool {
+    kind is .Abstract | .Accessor | .Async | .Const | .Declare | .Default | .Export | .In | .Public | .Private | .Protected | .Readonly | .Static | .Out | .Override
+}
+
+fn Parser.is_name(p: Parser, kind: Kind) -> bool {
+    is_binding(kind) && !(kind == .Yield && p.context.yields) && !(kind == .Await && p.context.awaits)
+}
+
+fn Parser.set(mut p: Parser, t: Lex, full: u64) {
+    p.kind = t.kind
+    p.start = t.start
+    p.end = t.end
+    p.newline = t.newline
+    p.full = full
+}
+
+fn Parser.peek(p: Parser) -> Lex { lex(p.text, p.end, p.jsx) }
+
+fn Parser.next(mut p: Parser) { p.set(p.peek(), p.end) }
+
+fn Parser.save(p: Parser) -> Save {
+    let token = Lex { kind: p.kind, start: p.start, end: p.end, newline: p.newline }
+    Save { token, full: p.full, nodes: p.nodes.len(), stack: p.stack.len(), errors: p.errors, error_at: p.error_at }
+}
+
+fn Parser.restore(mut p: Parser, s: Save) {
+    p.set(s.token, s.full)
+    p.nodes.truncate(s.nodes)
+    p.stack.truncate(s.stack)
+    while p.decorated.len() > 0 && p.decorated[p.decorated.len() - 1] >= s.nodes { p.decorated.truncate(p.decorated.len() - 1) }
+    p.errors = s.errors
+    p.error_at = s.error_at
+}
+
+fn Parser.look(mut p: Parser, probe: (mut Parser) -> bool) -> bool {
+    let saved = p.save()
+    let found = probe(mut p)
+    p.restore(saved)
+    found
+}
+
+fn Parser.attempt(mut p: Parser, parse: (mut Parser) -> bool) -> bool {
+    let saved = p.save()
+    let found = parse(mut p)
+    if !found { p.restore(saved) }
+    found
+}
+
+// One mistake counts once, however many rules notice it.
+fn Parser.error(mut p: Parser, at: u64) {
+    if p.errors == 0 || p.error_at != at { p.errors += 1 }
+    p.error_at = at
+}
+
+fn Parser.mark(p: Parser) -> Mark { Mark { pos: p.full, base: p.stack.len() } }
+
+fn Parser.push(mut p: Parser, node: Node) {
+    p.stack.push(p.nodes.len())
+    p.nodes.push(node)
+}
+
+fn Parser.close(mut p: Parser, m: Mark, kind: Kind) {
+    let parent = p.nodes.len()
+    let next = 0u64
+    for i in 0..p.stack.len() - m.base {
+        let id = p.stack[p.stack.len() - 1 - i]
+        p.nodes[id].parent = parent
+        p.nodes[id].next = next
+        next = id
+    }
+    p.stack.truncate(m.base)
+    p.push(Node { kind, pos: m.pos, end: p.full, child: next })
+}
+
+fn Parser.close_function(mut p: Parser, m: Mark, kind: Kind, parameters: u64) {
+    p.close(m, kind)
+    p.nodes[p.nodes.len() - 1].start = parameters
+}
+
+fn Parser.top(p: Parser) -> u64 { p.stack[p.stack.len() - 1] }
+
+fn Parser.top_kind(p: Parser) -> Kind { p.nodes[p.top()].kind }
+
+fn Parser.role(mut p: Parser, role: Role) { p.nodes[p.top()].role = role }
+
+fn Parser.leaf(mut p: Parser, kind: Kind) {
+    p.push(Node { kind, pos: p.full, end: p.end, start: p.start })
+    p.next()
+}
+
+// Keep the current token as it is.
+fn Parser.token(mut p: Parser) {
+    let kind = p.kind
+    p.leaf(kind)
+}
+
+fn Parser.missing(mut p: Parser) { p.push(Node { kind: .Name, pos: p.full, end: p.full, start: p.full }) }
+
+// Discard a finished node, so its text belongs to the node around it.
+fn Parser.drop_node(mut p: Parser, depth: u64) {
+    let at = p.stack.len() - 1 - depth
+    for i in at..p.stack.len() - 1 { p.stack[i] = p.stack[i + 1] }
+    p.stack.truncate(p.stack.len() - 1)
+}
+
+fn Parser.take(mut p: Parser, kind: Kind) -> bool {
+    if p.kind != kind { return false }
+    p.next()
+    true
+}
+
+fn Parser.expect(mut p: Parser, kind: Kind) -> bool {
+    if p.take(kind) { return true }
+    p.error(p.start)
+    false
+}
+
+fn Parser.need(mut p: Parser, kind: Kind) { let _ = p.expect(kind) }
+
+fn Parser.take_leaf(mut p: Parser, kind: Kind) -> bool {
+    if p.kind != kind { return false }
+    p.leaf(kind)
+    true
+}
+
+fn Parser.can_end(p: Parser) -> bool { p.newline || p.kind is .Semicolon | .CloseBrace | .End }
+
+fn Parser.take_semicolon(mut p: Parser) -> bool {
+    if !p.can_end() { return false }
+    let _ = p.take(.Semicolon)
+    true
+}
+
+fn Parser.semicolon(mut p: Parser) {
+    if !p.take_semicolon() { p.error(p.start) }
+}
+
+fn Parser.identifier(mut p: Parser, valid: bool) {
+    if !valid { p.error(if p.kind == .End { p.full } else { p.start }) }
+    if valid || p.kind == .PrivateName {
+        if p.kind == .Await { p.await_name = true }
+        p.leaf(.Name)
+    } else { p.missing() }
+}
+
+fn Parser.word(mut p: Parser) { p.identifier(is_word(p.kind)) }
+
+fn Parser.name(mut p: Parser) { p.identifier(p.is_name(p.kind)) }
+
+// A dot at the end of a line usually means the name wasn't typed yet, so the
+// next line's statement isn't its name.
+fn Parser.after_dot(mut p: Parser, private: bool) {
+    if p.newline && is_word(p.kind) {
+        let after = p.peek()
+        if is_word(after.kind) && !after.newline {
+            p.error(p.full)
+            p.missing()
+            return
+        }
+    }
+    if p.kind != .PrivateName { p.word() }
+    else if private { p.leaf(.PrivateName) }
+    else {
+        p.next()
+        p.error(p.full)
+        p.missing()
+    }
+}
+
+fn Parser.join_greater(mut p: Parser) {
+    if p.kind != .Greater { return }
+    let end = p.end
+    while end < p.start + 3 && lex_byte(p.text, end) == '>' { end += 1 }
+    let assigns = lex_byte(p.text, end) == '='
+    p.kind = if end == p.start + 1 { if assigns { .Relational } else { .Greater } } else if assigns { .Assign } else { .Shift }
+    p.end = if assigns { end + 1 } else { end }
+}
+
+fn Parser.split_less(mut p: Parser) -> bool {
+    if p.kind == .ShiftLeft {
+        p.kind = .Less
+        p.end = p.start + 1
+    }
+    p.kind == .Less
+}
+
+// Every kind of list the grammar has. When code is broken, a token that could
+// continue or end any list still open belongs there; any other token is skipped.
+@derive(Copy, Eq)
+enum List {
+    Source, Block, Switch, Case, TypeMembers, ClassMembers, EnumMembers, HeritageClauses, Heritage, Variables, ForVariables,
+    ObjectBinding, ArrayBinding, Arguments, Object, Array, JsxAttributes, JsxChildren, Parameters, ArrowParameters, JsDocParameters,
+    TypeParameters, TypeArguments, Tuple, Imports, Exports, Attributes
+}
+
+fn Parser.starts(mut p: Parser, list: List, recovering: bool) -> bool {
+    let kind = p.kind
+    match list {
+        .Source | .Block | .Case => !(kind == .Semicolon && recovering) && p.starts_statement(),
+        .Switch => kind is .Case | .Default,
+        .TypeMembers => p.look(starts_type_member),
+        .ClassMembers => p.look(starts_class_member) || (kind == .Semicolon && !recovering),
+        .EnumMembers => kind == .OpenBracket || is_property(kind),
+        .Object => kind is .OpenBracket | .Star | .Dots | .Dot || is_property(kind),
+        .ObjectBinding => kind is .OpenBracket | .Dots || is_property(kind),
+        .Attributes => kind == .Str || is_word(kind),
+        .HeritageClauses => kind is .Extends | .Implements,
+        .Heritage => {
+            if kind == .OpenBrace { return p.look(starts_heritage_object) }
+            if kind is .Extends | .Implements && (p.look { q => q.next(); q.starts_expression() }) { return false }
+            if recovering { p.is_name(kind) } else { p.starts_operand() }
+        },
+        .Variables | .ForVariables => p.starts_binding(),
+        .ArrayBinding => kind is .Comma | .Dots || p.starts_binding(),
+        .TypeParameters => kind is .In | .Const || p.is_name(kind),
+        .Array => kind is .Comma | .Dot | .Dots || p.starts_expression(),
+        .Arguments => kind == .Dots || p.starts_expression(),
+        .Parameters | .ArrowParameters => p.starts_parameter(false),
+        .JsDocParameters => p.starts_parameter(true),
+        .TypeArguments | .Tuple => kind == .Comma || p.starts_type(false),
+        .Imports | .Exports => kind == .Str || (is_word(kind) && !(kind == .From && p.peek().kind == .Str)),
+        .JsxAttributes => kind == .OpenBrace || is_word(kind),
+        .JsxChildren => true,
+    }
+}
+
+fn Parser.ends(p: Parser, list: List) -> bool {
+    let kind = p.kind
+    if kind == .End { return true }
+    match list {
+        .Source => false,
+        .Block | .Switch | .TypeMembers | .ClassMembers | .EnumMembers | .Object | .ObjectBinding | .Imports | .Exports | .Attributes => kind == .CloseBrace,
+        .Case => kind is .CloseBrace | .Case | .Default,
+        .Heritage => kind is .OpenBrace | .Extends | .Implements,
+        .Variables | .ForVariables => p.can_end() || kind is .In | .Of | .Arrow,
+        .TypeParameters => kind is .Greater | .OpenParen | .OpenBrace | .Extends | .Implements,
+        .Arguments => kind is .CloseParen | .Semicolon,
+        .Array | .Tuple | .ArrayBinding => kind == .CloseBracket,
+        .Parameters | .ArrowParameters | .JsDocParameters => kind is .CloseParen | .CloseBracket,
+        .TypeArguments => kind != .Comma,
+        .HeritageClauses => kind is .OpenBrace | .CloseBrace,
+        .JsxAttributes => kind is .Greater | .Slash,
+        .JsxChildren => kind == .Less && p.peek().kind == .Slash,
+    }
+}
+
+// False when a tentative arrow function turns out to be something else.
+fn Parser.element(mut p: Parser, list: List) -> bool {
+    match list {
+        .Source | .Block | .Case => p.statement(),
+        .Switch => p.case_clause(),
+        .TypeMembers => p.type_member(),
+        .ClassMembers => p.class_member(),
+        .EnumMembers => p.enum_member(),
+        .Object => p.object_member(),
+        .Attributes => p.import_attribute(),
+        .HeritageClauses => p.heritage_clause(),
+        .Heritage => p.heritage(),
+        .Variables => p.variable(true),
+        .ForVariables => p.variable(false),
+        .ObjectBinding => p.object_binding(),
+        .ArrayBinding => p.array_binding(),
+        .TypeParameters => p.type_parameter(),
+        .Array => p.spread_or_value(),
+        .Arguments => {
+            let saved = p.context
+            p.context.no_in = false
+            p.context.decorated = false
+            p.spread_or_value()
+            p.context = saved
+        },
+        .Parameters | .ArrowParameters => return p.parameter(list == .ArrowParameters),
+        .JsDocParameters => p.jsdoc_parameter(),
+        .TypeArguments => p.any_type(),
+        .Tuple => p.tuple_member(),
+        .Imports => p.specifier(.ImportSpecifier),
+        .Exports => p.specifier(.ExportSpecifier),
+        .JsxAttributes => p.jsx_attribute(),
+        .JsxChildren => (),
+    }
+    if list is .Source | .Block | .Case | .TypeMembers | .ClassMembers | .EnumMembers | .Object | .Array { p.role(.Item) }
+    true
+}
+
+fn Parser.recover(mut p: Parser) -> bool {
+    p.error(p.start)
+    for i in 0..p.lists.len() {
+        let list = p.lists[i]
+        if p.starts(list, true) || p.ends(list) { return true }
+    }
+    p.next()
+    false
+}
+
+fn Parser.list(mut p: Parser, list: List) {
+    p.lists.push(list)
+    while !p.ends(list) {
+        if p.starts(list, false) { let _ = p.element(list) }
+        else if p.recover() { break }
+    }
+    p.lists.truncate(p.lists.len() - 1)
+}
+
+fn Parser.delimited(mut p: Parser, list: List) -> bool {
+    p.lists.push(list)
+    let whole = true
+    while true {
+        if p.starts(list, false) {
+            let from = p.full
+            if !p.element(list) {
+                whole = false
+                break
+            }
+            if p.take(.Comma) { continue }
+            if p.ends(list) { break }
+            p.error(p.start)
+            if list is .Object | .Attributes && p.kind == .Semicolon && !p.newline { p.next() }
+            if from == p.full { p.next() }
+        } else if p.ends(list) || p.recover() { break }
+    }
+    p.lists.truncate(p.lists.len() - 1)
+    whole
+}
+
+fn Parser.bracketed(mut p: Parser, list: List, open: Kind, close: Kind) {
+    if !p.expect(open) { return }
+    let _ = p.delimited(list)
+    p.need(close)
+}
+
+@derive(Copy)
+struct Modifiers { any: bool = false, async: bool = false, exported: bool = false, default: bool = false }
+
+fn follows_modifier(p: Parser) -> bool { p.kind is .OpenBracket | .OpenBrace | .Star | .Dots || is_property(p.kind) }
+
+fn follows_export(p: Parser) -> bool { p.kind == .At || (!(p.kind is .Star | .As | .OpenBrace) && follows_modifier(p)) }
+
+fn follows_default(p: Parser) -> bool {
+    let after = p.peek()
+    p.kind is .Class | .Function | .Interface | .At || (!after.newline && ((p.kind == .Abstract && after.kind == .Class) || (p.kind == .Async && after.kind == .Function)))
+}
+
+// Words such as `type` and `static` are modifiers only before something they can modify.
+fn skip_modifier(mut p: Parser) -> bool {
+    let kind = p.kind
+    p.next()
+    match kind {
+        .Const => p.kind == .Enum,
+        .Export => {
+            if p.kind is .Default | .Type {
+                let typed = p.kind == .Type
+                return p.look { q => q.next(); if typed { follows_export(q) } else { follows_default(q) } }
+            }
+            follows_export(p)
+        },
+        .Default => follows_default(p),
+        .Static => follows_modifier(p),
+        .Get | .Set => p.kind == .OpenBracket || is_property(p.kind),
+        _ => !p.newline && follows_modifier(p),
+    }
+}
+
+fn skip_const(mut p: Parser) -> bool {
+    p.next()
+    !p.newline && follows_modifier(p)
+}
+
+fn Parser.take_accessor(mut p: Parser) -> bool { p.kind is .Get | .Set && p.attempt(skip_modifier) }
+
+fn Parser.decorators(mut p: Parser) -> bool {
+    let found = false
+    while p.kind == .At {
+        found = true
+        let m = p.mark()
+        p.next()
+        let saved = p.context
+        p.context.decorated = true
+        if p.context.awaits && p.kind == .Await {
+            let inner = p.mark()
+            p.name()
+            p.next()
+            p.member_rest(inner, true)
+            p.call_rest(inner)
+        } else { p.left_side() }
+        p.context = saved
+        p.close(m, .Other)
+    }
+    found
+}
+
+fn Parser.modifiers(mut p: Parser, target: Modified) -> Modifiers {
+    let found = Modifiers {}
+    let decorators = target is .Declaration | .ClassMember
+    let fixed = false
+    if decorators && p.decorators() { found.any = true }
+    let trailing = decorators
+    let leading = false
+    while true {
+        let kind = p.kind
+        let leaf = Node { kind, pos: p.full, end: p.end, start: p.start }
+        let taken = if kind == .Const && target is .ClassMember | .TypeParameter { p.attempt(skip_const) }
+            else if kind == .Static && (fixed || (target == .ClassMember && p.peek().kind == .OpenBrace)) { false }
+            else { is_modifier(kind) && p.attempt(skip_modifier) }
+        if !taken {
+            // Decorators may also sit between the modifiers and the declaration.
+            if !leading || !trailing || !p.decorators() { break }
+            trailing = false
+            continue
+        }
+        p.push(leaf)
+        leading = true
+        found.any = true
+        if kind == .Static { fixed = true }
+        if kind == .Async { found.async = true }
+        if kind == .Export { found.exported = true }
+        if kind == .Default { found.default = true }
+    }
+    found
+}

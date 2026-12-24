@@ -1,0 +1,155 @@
+namespace nicoslop
+
+const USAGE: str = """
+nicoslop finds copied code in a git repository's TypeScript and JavaScript.
+
+  nicoslop [--base <ref>]   copies the current change adds, and copy groups it
+                            edits in only some places, against <ref>
+                            (default: the remote's default branch)
+  nicoslop like <file>[:<from>-<to>]
+                            code in this repo that the file, or those lines of
+                            it, repeats: check new code before writing it. The
+                            file can be a draft outside the repo, or - for
+                            TypeScript (TSX) on stdin
+  nicoslop repo [--limit <n>]
+                            the worst copy groups in the working tree (default 20)
+  nicoslop page [<repo>...] [--out <file>]
+                            one HTML page of every copy group on each repo's
+                            default branch (default: this repo)
+
+  --json                    print the check, like or repo result as JSON
+  -C <dir>                  first, before the command: run as if started in
+                            <dir>
+
+An identical copy is the same code. A nearly identical copy is the same code
+with different local names or values. A loosely similar copy shares at least
+half its names, values and text in order, with edits between; merge it only
+when the merged code is simpler. The check and like exit with 1 when they find
+identical or nearly identical copies to act on, and with 2 on an error.
+"""
+
+extern service Directory { fn change(path: std.ffi.CStr) -> i32 = "chdir" }
+
+struct Options {
+    command: str, positional: Vec<str> = [], json: bool = false,
+    limit: u64 = 20, base: str = "", out: str = ""
+}
+
+fn parse_args(args: Vec<str>, offset: u64) -> Options fails { Problem } {
+    let first = args.get_cloned(offset) ?? ""
+    let explicit = first == "like" || first == "page" || first == "repo" || first == "diff"
+    let opts = Options { command: if explicit { first.clone() } else { "diff" } }
+    let i = offset
+    if explicit { i += 1 }
+    while i < args.len() {
+        let arg: view str = args[i]
+        i += 1
+        if !arg.starts_with("-") || arg == "-" {
+            if opts.command == "diff" { fail Problem { message: "unknown command $arg" } }
+            if opts.command == "repo" || (opts.command == "like" && !opts.positional.is_empty()) {
+                fail Problem { message: "unexpected $arg" }
+            }
+            opts.positional.push(arg.to_owned())
+        } else if arg == "--json" && opts.command != "page" {
+            opts.json = true
+        } else {
+            if !(arg == "--out" && opts.command == "page" || arg == "--base" && opts.command == "diff" || arg == "--limit" && opts.command == "repo") {
+                fail Problem { message: "unknown option $arg" }
+            }
+            if i >= args.len() || args[i].is_empty() { fail Problem { message: "$arg needs a value" } }
+            if arg == "--limit" {
+                opts.limit = std.num.parse_u64(args[i]) ?? 0
+                if opts.limit == 0 { fail Problem { message: "--limit must be a positive whole number" } }
+            } else if arg == "--out" { opts.out = args[i].clone() }
+            else { opts.base = args[i].clone() }
+            i += 1
+        }
+    }
+    if opts.positional.is_empty() {
+        if opts.command == "page" { opts.positional.push(".") }
+        if opts.command == "like" { fail Problem { message: "like needs a file, a file:<from>-<to> range, or - for stdin" } }
+    }
+    move opts
+}
+
+fn repo_report(scans: Vec<Scan>, limit: u64) -> Report {
+    let groups = clusters(scans, .Report, Set.new<str>())
+    let total = groups.len()
+    let n = std.num.min(limit, total)
+    let exact = 0u64
+    let near = 0u64
+    for g in groups {
+        if g.kind == "identical" { exact += 1 }
+        if g.kind == "nearly_identical" { near += 1 }
+    }
+    let copies = plural(total, "copy group", "copy groups")
+    let files = plural(scans.len(), "file", "files")
+    let text = "nicoslop: $copies in $files ($exact identical, $near nearly identical, ${total - exact - near} loosely similar)"
+    if total > 0 { text.push("; worst $n:") }
+    let json = "{\"files\":${scans.len()},\"groups\":$total,\"worst\":["
+    let index = 0u64
+    for i in 0..n {
+        let g: view Cluster = groups[i]
+        if i > 0 { json.push(",") }
+        if i == exact + near { text.push("\n\n$LOOSE_HEADING"); index = 0 }
+        index += 1
+        text.push("\n\n$index. ${kind_name(g.kind)} copy, ${g.lines} lines, ${g.places.len()} places")
+        json.push("{\"kind\":${quote(g.kind)},\"lines\":${g.lines},\"places\":[")
+        for j in 0..g.places.len() {
+            let p = g.places[j]
+            let path: view str = scans[p.file].path
+            if j > 0 { json.push(",") }
+            json.push(span_json(path, p.first, p.last))
+            text.push("\n   ${location(path, p.first, p.last)}")
+        }
+        json.push("]}")
+    }
+    json.push("]}")
+    Report { text: move text, json: move json, found: false }
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.os.Libc, Directory, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let offset = 0u64
+    if !args.is_empty() && args[0] == "-C" {
+        if args.len() < 2 { fail Problem { message: "-C needs a directory" } }
+        provide { std.mem.Arena } {
+            let dir = std.ffi.CStr.from_str(args[1]) catch { std.Malformed { .. } => fail Problem { message: "invalid directory" } }
+            if Directory.change(dir) != 0 { fail Problem { message: "cannot enter ${args[1]}" } }
+        }
+        offset = 2
+    }
+    if args.contains("-h") || args.contains("--help") {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return 0
+    }
+    let opts = parse_args(args, offset)?
+    if opts.command == "page" {
+        let path = run_page(opts.positional, opts.out)?
+        std.sys.Stdio.write_out("$path\n")?
+        return 0
+    }
+    let root = repo_root(".")?
+    let report = if opts.command == "repo" {
+        let scans = scan_sources(tree(root)?)
+        repo_report(scans, opts.limit)
+    } else if opts.command == "like" {
+        run_like(root, opts.positional[0])?
+    } else {
+        let base = if opts.base.is_empty() { default_base(root)? } else { opts.base.clone() }
+        run_diff(root, base, merge_base(root, base)?)?
+    }
+    if opts.json {
+        let pretty = std.json.format_pretty(report.json) catch { std.json.Bad { .. } => fail Problem { message: "invalid report" } }
+        std.sys.Stdio.write_out("$pretty\n")?
+    } else { std.sys.Stdio.write_out("${report.text}\n")? }
+    if report.found { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    provide { std.os.Libc, Directory } {
+        run(std.os.args()) catch {
+            Problem { message } => { std.sys.Stdio.eprintln("nicoslop: $message"); 2 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("nicoslop: output failed"); 2 }
+        }
+    }
+}

@@ -1,0 +1,187 @@
+namespace nicoslop
+
+@derive(Copy)
+struct DiffRow { file: u64, first: u64, last: u64, marked: bool }
+
+// Either most of a match was pasted, or the paste extends an existing match by a whole stretch.
+fn mostly_added(after: Scan, p: Place, hunks: Vec<Hunk>) -> bool {
+    let added = 0u64
+    for h in hunks {
+        if !h.code || h.new_count == 0 { continue }
+        let first = std.num.max(p.first, h.new_start)
+        let end = std.num.min(p.last + 1, h.new_start + h.new_count)
+        if end <= first { continue }
+        let count = end - first
+        if h.new_count >= h.old_count + MIN_LINES && count >= MIN_LINES {
+            let (from, to) = tokens_on_lines(after, first, count)
+            if to - from >= MIN_TOKENS { return true }
+        }
+        added += count
+    }
+    added * 2 >= p.last - p.first + 1
+}
+
+// Shift both edges together. A deletion can trim either edge or remove the whole copy.
+fn current_lines(mut row: DiffRow, hunks: Vec<Hunk>) {
+    let first = row.first
+    let last = row.last
+    for h in hunks {
+        let start = if h.old_count == 0 { h.old_start + 1 } else { h.old_start }
+        let end = start + h.old_count - 1
+        if end < first {
+            row.first = row.first + h.new_count - h.old_count
+            row.last = row.last + h.new_count - h.old_count
+        } else if start <= last {
+            if start <= first {
+                row.first = if h.new_count == 0 { h.new_start + 1 } else { h.new_start }
+            }
+            if end >= last {
+                row.last = if h.new_count == 0 { h.new_start } else { h.new_start + h.new_count - 1 }
+            } else {
+                row.last = row.last + h.new_count - h.old_count
+            }
+            row.marked = row.marked || h.code
+        }
+    }
+}
+
+fn diff_survives(scan: Scan, row: DiffRow, old_tokens: u64) -> bool {
+    if row.last < row.first { return false }
+    if !row.marked { return true }
+    let (from, to) = tokens_on_lines(scan, row.first, row.last - row.first + 1)
+    if to - from >= MIN_TOKENS || (to - from) * 2 >= old_tokens { return true }
+    // A shortened calculation or condition still needs review.
+    for i in from..to {
+        if scan.tokens[i].operation { return true }
+    }
+    false
+}
+
+struct DiffSection { text: str = "", entries: Vec<str> = [] }
+
+fn diff_group(mut section: DiffSection, scans: Vec<Scan>, kind: str, lines: u64, rows: Vec<DiffRow>, partial: bool) {
+    if !(rows.any { r => r.marked }) { return }
+    if partial && !(rows.any { r => !r.marked }) { return }
+    let key = if partial { "edited" } else { "new" }
+    let places: Vec<str> = []
+    section.text.push("\n\n${section.entries.len() + 1}. ${kind_name(kind)} copy, $lines lines, ${rows.len()} places")
+    for marked in [true, false] {
+        let label = if partial {
+            if marked { "edited   " } else { "unchanged" }
+        } else {
+            if marked { "new" } else { "has" }
+        }
+        for row in rows {
+            if row.marked != marked { continue }
+            let path: view str = scans[row.file].path
+            section.text.push("\n   $label  ${location(path, row.first, row.last)}")
+            let span = span_json(path, row.first, row.last)
+            places.push("${span[0..span.len() - 1]},\"$key\":$marked}")
+        }
+    }
+    section.entries.push("{\"kind\":${quote(kind)},\"lines\":$lines,\"places\":[${std.text.join(places, ",")}]}")
+}
+
+fn diff_report(base: str, files: u64, added: DiffSection, partial: DiffSection, loose: DiffSection) -> Report {
+    let json = "{\"base\":${quote(base)},\"files\":$files,\"added\":[${std.text.join(added.entries, ",")}],\"partial\":[${std.text.join(partial.entries, ",")}],\"loose\":[${std.text.join(loose.entries, ",")}]}"
+    let scope = "against $base, ${plural(files, "file", "files")}"
+    let found = !added.entries.is_empty() || !partial.entries.is_empty()
+    let text = if files == 0 {
+        "nicoslop: nothing checked, no TypeScript or JavaScript to compare against $base (tests, declarations and generated files are skipped)"
+    } else if !found && loose.entries.is_empty() {
+        "nicoslop: no copies in this change ($scope)"
+    } else {
+        "nicoslop: $scope"
+    }
+    if !added.entries.is_empty() {
+        text.push("\n\n${plural(added.entries.len(), "copy", "copies")} this change adds. Reuse or merge each one:")
+        text.push(added.text)
+    }
+    if !partial.entries.is_empty() {
+        text.push("\n\n${plural(partial.entries.len(), "copy group", "copy groups")} this change edits in only some places. Update the others the same way, or merge them:")
+        text.push(partial.text)
+    }
+    if !loose.entries.is_empty() {
+        text.push("\n\n$LOOSE_HEADING")
+        text.push(loose.text)
+    }
+    Report { text, json, found }
+}
+
+fn run_diff(root: str, base: str, since: str) -> Report needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let paths = changed(root, since)?
+    let (sources, untracked) = source_paths(root)?
+    for change in move untracked { paths.push(move change) }
+    let files = if (paths.any { p => is_source(p.path) }) { read_sources(root, move sources)? } else { [] }
+    let current: Map<str, u64> = Map.new()
+    for i in 0..files.len() { current.insert(files[i].path.clone(), i) }
+    let touching: Set<str> = Set.new()
+    let moved: Map<str, u64> = Map.new()
+    for p in paths {
+        let .Some(file) = current.lookup(p.path) else { continue }
+        let _ = touching.insert(p.path.clone())
+        if !p.old.is_empty() { moved.insert(p.old.clone(), file) }
+    }
+    let added = DiffSection {}
+    let partial = DiffSection {}
+    let loose = DiffSection {}
+    if touching.is_empty() { return diff_report(base, 0, added, partial, loose) }
+    let scans = scan_sources(move files)
+    let before: Vec<Scan> = if moved.is_empty() { [] } else { scan_sources(snapshot(root, since)?) }
+    let previous: Map<str, u64> = Map.new()
+    for i in 0..before.len() { previous.insert(before[i].path.clone(), i) }
+    let groups = clusters(scans, .Report, touching)
+    let old_groups = clusters(before, .Before, Set.new())
+
+    // Only read Git line changes for files that a copy group reaches.
+    let reached: Set<u64> = Set.new()
+    for group in groups {
+        for p in group.places { let _ = reached.insert(p.file) }
+    }
+    for group in old_groups {
+        for p in group.places {
+            if moved.lookup(before[p.file].path) is .Some(file) { let _ = reached.insert(file) }
+        }
+    }
+    let changes: Map<u64, Vec<Hunk>> = Map.new()
+    let missing = Scan { path: "", text: "", tokens: [], windows: [], lines: [0], locals: [], top: [] }
+    for p in paths {
+        let .Some(file) = moved.lookup(p.old) else { continue }
+        if !reached.contains(file) { continue }
+        let prior: view Scan = if previous.lookup(p.old) is .Some(i) { before[i] } else { missing }
+        changes.insert(file, line_hunks(root, since, p.old, prior, scans[file])?)
+    }
+    for group in groups {
+        let rows: Vec<DiffRow> = []
+        for p in group.places {
+            let marked = if changes.get_view(p.file) is .Some(hunks) {
+                mostly_added(scans[p.file], p, hunks)
+            } else {
+                touching.contains(scans[p.file].path)
+            }
+            rows.push(DiffRow { file: p.file, first: p.first, last: p.last, marked })
+        }
+        if group.kind == "loosely_similar" {
+            diff_group(mut loose, scans, group.kind, group.lines, rows, false)
+        } else {
+            diff_group(mut added, scans, group.kind, group.lines, rows, false)
+        }
+    }
+    for group in old_groups {
+        let rows: Vec<DiffRow> = []
+        let lines = 0u64
+        for p in group.places {
+            let path: view str = before[p.file].path
+            let file = moved.get(path) ?? current.get(path) ?? continue
+            let row = DiffRow { file, first: p.first, last: p.last, marked: false }
+            if moved.contains(path) {
+                if changes.get_view(file) is .Some(hunks) { current_lines(mut row, hunks) }
+            }
+            if !diff_survives(scans[file], row, p.end - p.start) { continue }
+            lines = std.num.max(lines, row.last - row.first + 1)
+            rows.push(row)
+        }
+        diff_group(mut partial, scans, group.kind, lines, rows, true)
+    }
+    diff_report(base, scans.len(), added, partial, loose)
+}

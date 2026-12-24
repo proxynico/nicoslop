@@ -1,0 +1,747 @@
+namespace nicoslop
+
+fn precedence(kind: Kind) -> u64 {
+    match kind {
+        .Coalesce | .Or => 5,
+        .And => 6,
+        .Bar => 7,
+        .Caret => 8,
+        .Amp => 9,
+        .Equality => 10,
+        .Less | .Greater | .Relational | .Instanceof | .In | .As | .Satisfies => 11,
+        .ShiftLeft | .Shift => 12,
+        .Plus | .Minus => 13,
+        .Star | .Slash | .Percent => 14,
+        .Power => 15,
+        _ => 0,
+    }
+}
+
+fn Parser.starts_operator(p: Parser) -> bool { precedence(p.kind) > 0 && !(p.kind == .In && p.context.no_in) }
+
+fn Parser.starts_operand(p: Parser) -> bool {
+    match p.kind {
+        .This | .Super | .Null | .True | .False | .Number | .Str | .Template | .TemplateHead | .OpenParen | .OpenBracket | .OpenBrace
+            | .Function | .Class | .New | .Slash | .SlashEquals => true,
+        .Import => p.peek().kind is .OpenParen | .Less | .Dot,
+        _ => p.is_name(p.kind),
+    }
+}
+
+fn Parser.starts_expression(p: Parser) -> bool {
+    p.kind is .Plus | .Minus | .Tilde | .Bang | .Delete | .Typeof | .Void | .Step | .Less | .Await | .Yield | .PrivateName | .At || p.starts_operand() || p.starts_operator()
+}
+
+fn Parser.expression(mut p: Parser) {
+    let saved = p.context
+    p.context.decorated = false
+    let m = p.mark()
+    p.assignment(true)
+    while p.take_leaf(.Comma) {
+        p.assignment(true)
+        p.close(m, .Binary)
+    }
+    p.context = saved
+}
+
+// Inside brackets, `in` is an operator again even in the head of a for loop.
+fn Parser.enclosed(mut p: Parser) {
+    let saved = p.context
+    p.context.no_in = false
+    p.expression()
+    p.context = saved
+}
+
+fn Parser.enclosed_assignment(mut p: Parser) {
+    let saved = p.context
+    p.context.no_in = false
+    p.assignment(true)
+    p.context = saved
+}
+
+fn Parser.initializer(mut p: Parser) -> bool {
+    let found = p.take(.Equals)
+    if found { p.assignment(true) }
+    found
+}
+
+// Yield and await are operators where the function allows them, or where the
+// same line continues with something they could apply to.
+fn Parser.applies(p: Parser, kind: Kind, allowed: bool) -> bool {
+    if p.kind != kind || allowed { return p.kind == kind }
+    let after = p.peek()
+    is_property(after.kind) && !after.newline
+}
+
+// `arrows` is false in the middle of a?b:c, where (x): y => z would take the colon.
+fn Parser.assignment(mut p: Parser, arrows: bool) {
+    let m = p.mark()
+    if p.applies(.Yield, p.context.yields) {
+        p.next()
+        if !p.newline && (p.kind == .Star || p.starts_expression()) {
+            let _ = p.take_leaf(.Star)
+            p.assignment(true)
+        }
+        return p.close(m, .Operand)
+    }
+    if p.parenthesized_arrow(arrows) { return }
+    if p.kind == .Async && p.look(starts_async_arrow) {
+        p.leaf(.Async)
+        p.binary(0)
+        return p.simple_arrow(m, Flow { awaits: true }, arrows)
+    }
+    p.binary(0)
+    if p.top_kind() == .Name && p.kind == .Arrow { return p.simple_arrow(m, Flow {}, arrows) }
+    if !(p.top_kind() is .Operand | .Binary) {
+        p.join_greater()
+        if p.kind is .Equals | .StarEquals | .SlashEquals | .Assign {
+            p.token()
+            p.assignment(arrows)
+            return p.close(m, .Binary)
+        }
+    }
+    if p.kind != .Question { return }
+    p.leaf(.Question)
+    let saved = p.context
+    p.context.no_in = false
+    p.context.decorated = false
+    p.assignment(false)
+    p.context = saved
+    if p.take_leaf(.Colon) { p.assignment(arrows) }
+    else {
+        p.error(p.start)
+        p.missing()
+    }
+    p.close(m, .Conditional)
+}
+
+fn starts_async_arrow(mut p: Parser) -> bool {
+    p.next()
+    if p.newline || p.kind == .Arrow { return false }
+    p.binary(0)
+    !p.newline && p.top_kind() == .Name && p.kind == .Arrow
+}
+
+fn Parser.simple_arrow(mut p: Parser, m: Mark, flow: Flow, arrows: bool) {
+    p.role(.Name)
+    let start = p.nodes[p.top()].pos
+    p.close(Mark { pos: start, base: p.stack.len() - 1 }, .Parameter)
+    p.leaf(.Arrow)
+    p.arrow_body(flow, arrows)
+    p.close_function(m, .ArrowFunction, start)
+}
+
+fn Parser.arrow_body(mut p: Parser, flow: Flow, arrows: bool) {
+    if p.kind == .OpenBrace { return p.function_block(flow, false) }
+    // A statement here means the opening brace is missing.
+    if !(p.kind is .Semicolon | .Function | .Class) && p.starts_statement() && (p.kind == .At || !p.starts_expression()) {
+        return p.function_block(flow, true)
+    }
+    let saved = p.context
+    p.context.yields = false
+    p.context.awaits = flow.awaits
+    p.assignment(arrows)
+    p.context = saved
+}
+
+@derive(Copy)
+enum Arrow { No, Yes, Maybe }
+
+fn Parser.arrow_ahead(mut p: Parser) -> Arrow {
+    if p.kind == .Arrow { return .Yes }
+    if !(p.kind is .OpenParen | .Less | .Async) { return .No }
+    if p.kind == .Async {
+        p.next()
+        if p.newline || !(p.kind is .OpenParen | .Less) { return .No }
+    }
+    let first = p.kind
+    p.next()
+    if first == .Less {
+        if !p.is_name(p.kind) && p.kind != .Const { return .No }
+        if !p.jsx { return .Maybe }
+        // <T,>, <T = X> and <T extends X> can't begin a JSX element.
+        let _ = p.take(.Const)
+        p.next()
+        if p.kind == .Extends { return if p.peek().kind is .Equals | .Greater | .Slash { .No } else { .Yes } }
+        return if p.kind is .Comma | .Equals { .Yes } else { .No }
+    }
+    let second = p.kind
+    if second == .CloseParen { return if p.peek().kind is .Arrow | .Colon | .OpenBrace { .Yes } else { .No } }
+    if second is .OpenBracket | .OpenBrace { return .Maybe }
+    if second == .Dots { return .Yes }
+    p.next()
+    if is_modifier(second) && second != .Async && p.is_name(p.kind) { return if p.kind == .As { .No } else { .Yes } }
+    if !p.is_name(second) && second != .This { return .No }
+    match p.kind {
+        .Colon => .Yes,
+        .Question => if p.peek().kind is .Colon | .Comma | .Equals | .CloseParen { .Yes } else { .No },
+        .Comma | .Equals | .CloseParen => .Maybe,
+        _ => .No,
+    }
+}
+
+fn Parser.parenthesized_arrow(mut p: Parser, arrows: bool) -> bool {
+    let saved = p.save()
+    let ahead = p.arrow_ahead()
+    p.restore(saved)
+    if ahead is .No || (ahead is .Maybe && p.not_arrow.contains(p.start)) { return false }
+    if ahead is .Yes { return p.arrow(ahead, true) }
+    if p.arrow(ahead, arrows) { return true }
+    p.restore(saved)
+    p.not_arrow.insert(p.start)
+    false
+}
+
+// A type that parsed only by inventing a name or a parameter list isn't a return type.
+fn Parser.invented(p: Parser, id: u64) -> bool {
+    let n = p.nodes[id]
+    let last = n.child
+    while last != 0 && p.nodes[last].next != 0 { last = p.nodes[last].next }
+    match n.kind {
+        .TypeReference => p.nodes[n.child].pos == p.nodes[n.child].end,
+        .FunctionType => p.text.byte(n.start - 1) != '(' || p.invented(last),
+        .ParenthesizedType => p.invented(last),
+        _ => false,
+    }
+}
+
+fn Parser.arrow(mut p: Parser, ahead: Arrow, arrows: bool) -> bool {
+    let certain = ahead is .Yes
+    let m = p.mark()
+    let flow = Flow { awaits: p.take_leaf(.Async) }
+    p.type_parameters()
+    let opened = p.expect(.OpenParen)
+    if !opened && !certain { return false }
+    let parameters = p.full
+    if opened {
+        if !p.parameter_list(if certain { .Parameters } else { .ArrowParameters }, flow) { return false }
+        if !p.expect(.CloseParen) && !certain { return false }
+    }
+    let typed = p.take(.Colon)
+    let jsdoc = false
+    if typed {
+        p.return_type()
+        if !certain && p.invented(p.top()) { return false }
+        let inner = p.top()
+        while p.nodes[inner].kind == .ParenthesizedType { inner = p.nodes[inner].child }
+        jsdoc = p.nodes[inner].kind == .JsDocFunction
+    }
+    if !certain && p.kind != .Arrow && (jsdoc || p.kind != .OpenBrace) { return false }
+    let body = p.kind is .Arrow | .OpenBrace
+    if !p.take_leaf(.Arrow) { p.error(p.start) }
+    if body { p.arrow_body(flow, arrows) } else {
+        p.name()
+        p.role(.Name)
+    }
+    if !arrows && typed && p.kind != .Colon { return false }
+    p.close_function(m, .ArrowFunction, parameters)
+    true
+}
+
+fn Parser.binary(mut p: Parser, floor: u64) {
+    let m = p.mark()
+    p.unary()
+    p.operators(m, floor)
+}
+
+fn Parser.operators(mut p: Parser, m: Mark, floor: u64) {
+    while true {
+        p.join_greater()
+        let level = precedence(p.kind)
+        if level < floor || (level == floor && p.kind != .Power) || (p.kind == .In && p.context.no_in) { return }
+        if p.kind is .As | .Satisfies {
+            if p.newline { return }
+            p.next()
+            p.any_type()
+            p.close(m, .Operand)
+        } else {
+            p.token()
+            p.binary(level)
+            p.close(m, .Binary)
+        }
+    }
+}
+
+fn Parser.unary(mut p: Parser) {
+    let m = p.mark()
+    if p.kind is .Plus | .Minus | .Tilde | .Bang | .Delete | .Typeof | .Void | .Await || (p.kind == .Less && !p.jsx) {
+        p.simple_unary()
+        if p.kind == .Power { p.error(m.pos) }
+        return
+    }
+    p.update()
+    if p.kind == .Power { p.operators(m, precedence(.Power)) }
+}
+
+fn Parser.simple_unary(mut p: Parser) {
+    let m = p.mark()
+    if p.kind is .Plus | .Minus | .Tilde | .Bang | .Delete | .Typeof | .Void || p.applies(.Await, p.context.awaits) {
+        p.next()
+        p.simple_unary()
+    } else if p.kind == .Less {
+        if p.jsx { return p.jsx_element(.Operand) }
+        p.next()
+        p.any_type()
+        p.need(.Greater)
+        p.simple_unary()
+    } else { return p.update() }
+    p.close(m, .Operand)
+}
+
+fn Parser.update(mut p: Parser) {
+    let m = p.mark()
+    if p.take(.Step) { p.left_side() }
+    else {
+        if p.jsx && p.kind == .Less {
+            let after = p.peek().kind
+            if is_word(after) || after == .Greater { return p.jsx_element(.Value) }
+        }
+        p.left_side()
+        if p.kind != .Step || p.newline { return }
+        p.next()
+    }
+    p.close(m, .Operand)
+}
+
+fn Parser.left_side(mut p: Parser) {
+    let m = p.mark()
+    let after = if p.kind == .Import { p.peek().kind } else { Kind.End }
+    if after is .OpenParen | .Less { p.leaf(.Import) }
+    else if after == .Dot {
+        p.next()
+        p.next()
+        p.word()
+        if p.last_word() == "meta" { p.import_meta = true }
+        p.close(m, .Other)
+    } else if p.kind == .Super {
+        p.leaf(.Super)
+        if p.kind == .Less && p.attempt(type_arguments) && !(p.kind is .Template | .TemplateHead) { p.close(m, .Instantiation) }
+        if !(p.kind is .OpenParen | .Dot | .OpenBracket) {
+            p.error(p.start)
+            p.after_dot(true)
+            p.role(.Name)
+            p.close(m, .PropertyAccess)
+        }
+    } else {
+        p.primary()
+        p.member_rest(m, true)
+    }
+    p.call_rest(m)
+}
+
+fn type_arguments(mut p: Parser) -> bool {
+    if p.script || !p.split_less() { return false }
+    p.next()
+    let _ = p.delimited(.TypeArguments)
+    p.join_greater()
+    if !p.take(.Greater) { return false }
+    if p.kind is .OpenParen | .Template | .TemplateHead { return true }
+    // a < b > c compares. A line break or an operator after > means a type argument.
+    !(p.kind is .Less | .Greater | .Plus | .Minus) && (p.newline || p.starts_operator() || !p.starts_expression())
+}
+
+// A call takes over the type arguments that were read as part of its function.
+fn Parser.unwrap(mut p: Parser) {
+    if p.top_kind() != .Instantiation { return }
+    let id = p.nodes[p.top()].child
+    p.stack.truncate(p.stack.len() - 1)
+    while id != 0 {
+        p.stack.push(id)
+        id = p.nodes[id].next
+    }
+}
+
+fn Parser.property(mut p: Parser, m: Mark, private: bool) {
+    p.after_dot(private)
+    p.role(.Name)
+    p.close(m, .PropertyAccess)
+}
+
+fn Parser.member_rest(mut p: Parser, m: Mark, chains: bool) {
+    while true {
+        let after = if chains && p.kind == .QuestionDot { p.peek().kind } else { Kind.End }
+        let chained = (is_word(after) || after is .OpenBracket | .Template | .TemplateHead) && p.take_leaf(.QuestionDot)
+        let access = if chained { is_word(p.kind) } else { p.take(.Dot) }
+        if access { p.property(m, true) }
+        else if (chained || !p.context.decorated) && p.take(.OpenBracket) {
+            if p.kind == .CloseBracket {
+                p.error(p.full)
+                p.missing()
+            } else { p.enclosed() }
+            p.need(.CloseBracket)
+            p.close(m, .Other)
+        } else if p.kind is .Template | .TemplateHead {
+            if !chained { p.unwrap() }
+            p.tagged(m)
+        } else if p.kind == .Bang && !p.newline {
+            p.next()
+            p.close(m, .Other)
+        } else if p.kind is .Less | .ShiftLeft && p.attempt(type_arguments) { p.close(m, .Instantiation) }
+        else { return }
+    }
+}
+
+fn Parser.tagged(mut p: Parser, m: Mark) {
+    if p.kind == .Template { p.leaf(.Template) } else { p.template(false) }
+    p.close(m, .Other)
+}
+
+fn Parser.call_rest(mut p: Parser, m: Mark) {
+    while true {
+        p.member_rest(m, true)
+        let chained = p.take_leaf(.QuestionDot)
+        let typed = chained && p.attempt(type_arguments)
+        if chained && p.kind is .Template | .TemplateHead {
+            p.tagged(m)
+            continue
+        }
+        if typed || p.kind == .OpenParen {
+            if !chained { p.unwrap() }
+            p.arguments()
+            p.close(m, .Other)
+            continue
+        }
+        if chained {
+            p.error(p.start)
+            p.missing()
+            p.role(.Name)
+            p.close(m, .PropertyAccess)
+        }
+        return
+    }
+}
+
+fn Parser.arguments(mut p: Parser) {
+    p.need(.OpenParen)
+    let _ = p.delimited(.Arguments)
+    p.need(.CloseParen)
+}
+
+fn Parser.spread_or_value(mut p: Parser) {
+    let m = p.mark()
+    if p.take(.Dots) {
+        p.assignment(true)
+        p.close(m, .Operand)
+    } else if p.kind == .Comma { p.close(m, .Other) }
+    else { p.assignment(true) }
+}
+
+fn Parser.primary(mut p: Parser) {
+    let m = p.mark()
+    match p.kind {
+        .Template | .Number | .Str | .This | .Super | .Null | .True | .False | .PrivateName => p.token(),
+        .OpenParen => {
+            p.next()
+            p.enclosed()
+            p.need(.CloseParen)
+            p.close(m, .Other)
+        },
+        .OpenBracket => {
+            p.next()
+            let _ = p.delimited(.Array)
+            p.need(.CloseBracket)
+            p.close(m, .ArrayLiteral)
+        },
+        .OpenBrace => {
+            p.next()
+            let _ = p.delimited(.Object)
+            p.need(.CloseBrace)
+            p.close(m, .ObjectLiteral)
+        },
+        .Async => {
+            let after = p.peek()
+            if after.kind == .Function && !after.newline { p.function_expression() } else { p.name() }
+        },
+        .Function => p.function_expression(),
+        .Class => p.class(m, false, .ClassExpression),
+        .At => {
+            let _ = p.modifiers(.Declaration)
+            if p.kind == .Class { p.class(m, false, .ClassExpression) }
+            else {
+                p.error(p.full)
+                p.close(m, .NoDeclaration)
+            }
+        },
+        .New => {
+            p.next()
+            if p.take(.Dot) { p.word() }
+            else {
+                let inner = p.mark()
+                p.primary()
+                p.member_rest(inner, false)
+                p.unwrap()
+                if p.kind == .OpenParen { p.arguments() }
+            }
+            p.close(m, .Other)
+        },
+        .Slash | .SlashEquals => {
+            p.end = lex_regex(p.text, p.start)
+            p.leaf(.Regex)
+        },
+        .TemplateHead => p.template(false),
+        _ => p.name(),
+    }
+}
+
+// The scanner reads a closing brace as a brace. Only here is it known to continue a template.
+fn Parser.template(mut p: Parser, typed: bool) {
+    let m = p.mark()
+    p.leaf(.TemplateHead)
+    let more = true
+    while more {
+        let span = p.mark()
+        if typed { p.any_type() } else { p.enclosed() }
+        more = false
+        if p.kind == .CloseBrace {
+            let (end, continues) = lex_string(p.text, p.start, '`', false)
+            p.end = end
+            more = continues
+            p.leaf(if more { .TemplateMiddle } else { .TemplateTail })
+        } else { p.error(p.start) }
+        p.close(span, .Other)
+    }
+    p.close(m, .Other)
+}
+
+fn Parser.object_member(mut p: Parser) {
+    let m = p.mark()
+    if p.take_leaf(.Dots) {
+        p.assignment(true)
+        return p.close(m, .Other)
+    }
+    let modifiers = p.modifiers(.Declaration)
+    if p.take_accessor() { return p.accessor(m, false) }
+    let generator = p.take_leaf(.Star)
+    let short = p.is_name(p.kind)
+    p.property_name()
+    let _ = p.take_leaf(.Question)
+    let _ = p.take_leaf(.Bang)
+    if generator || p.kind is .OpenParen | .Less { return p.function_rest(m, Flow { yields: generator, awaits: modifiers.async }, false, .Method) }
+    if short && p.kind != .Colon {
+        if p.take_leaf(.Equals) { p.enclosed_assignment() }
+        return p.close(m, .Shorthand)
+    }
+    p.need(.Colon)
+    p.enclosed_assignment()
+    p.close(m, .PropertyAssignment)
+}
+
+fn Parser.property_name(mut p: Parser) {
+    if p.kind is .Str | .Number | .PrivateName { p.token() }
+    else if p.kind == .OpenBracket {
+        let m = p.mark()
+        p.next()
+        p.enclosed()
+        p.need(.CloseBracket)
+        p.close(m, .Other)
+    } else { p.word() }
+    p.role(.Name)
+}
+
+fn Parser.function_expression(mut p: Parser) {
+    let saved = p.context
+    p.context.decorated = false
+    let m = p.mark()
+    let modifiers = p.modifiers(.TypeMember)
+    p.need(.Function)
+    let generator = p.take_leaf(.Star)
+    if is_binding(p.kind) {
+        p.identifier(true)
+        p.role(.Name)
+    }
+    p.function_rest(m, Flow { yields: generator, awaits: modifiers.async }, false, .FunctionExpression)
+    p.context = saved
+}
+
+fn Parser.jsx_text(mut p: Parser, from: u64) { p.set(lex_jsx_text(p.text, from), from) }
+
+fn Parser.same_tag(p: Parser, a: u64, b: u64) -> bool {
+    let x = p.nodes[a]
+    let y = p.nodes[b]
+    if x.kind != y.kind || (x.child == 0) != (y.child == 0) { return false }
+    if x.child == 0 && identifier_name(p.text[x.start..x.end]) != identifier_name(p.text[y.start..y.end]) { return false }
+    let i = x.child
+    let j = y.child
+    while i != 0 && j != 0 {
+        if !p.same_tag(i, j) { return false }
+        i = p.nodes[i].next
+        j = p.nodes[j].next
+    }
+    i == j
+}
+
+// Text follows a child's closing tag and code follows any other. Only a whole
+// value, never an operand, goes on to another element that lacks a shared parent.
+@derive(Copy, Eq)
+enum JsxPlace { Child, Value, Operand }
+
+fn Parser.jsx_element(mut p: Parser, place: JsxPlace) {
+    let inside = place != .Child
+    let m = p.mark()
+    p.jsx_opening(inside)
+    let opening = p.top()
+    let tag = p.nodes[opening].child
+    if p.nodes[opening].kind == .JsxOpening {
+        p.jsx_children(tag)
+        let last = p.nodes[p.top()]
+        let closing = last.child
+        while closing != 0 && p.nodes[closing].next != 0 { closing = p.nodes[closing].next }
+        if last.kind == .JsxElement && p.mismatched(p.top(), tag) {
+            // <a><b></a> closes the outer element, so the inner one is unfinished.
+            let child = p.top()
+            let before = last.child
+            while p.nodes[before].next != closing { before = p.nodes[before].next }
+            p.nodes[before].next = 0
+            p.nodes[child].end = p.nodes[closing].pos
+            p.stack.push(closing)
+        } else { p.jsx_closing(tag, inside) }
+        p.close(m, .JsxElement)
+    } else if p.nodes[opening].kind == .JsxOpeningFragment {
+        p.jsx_children(0)
+        p.jsx_closing(0, inside)
+        p.close(m, .JsxFragment)
+    }
+    if place == .Value && p.kind == .Less {
+        p.jsx_element(.Value)
+        p.close(m, .Binary)
+    }
+}
+
+// An element closed by its parent's tag rather than its own.
+fn Parser.mismatched(p: Parser, element: u64, outer: u64) -> bool {
+    let opening = p.nodes[element].child
+    let closing = opening
+    while p.nodes[closing].next != 0 { closing = p.nodes[closing].next }
+    if p.nodes[closing].kind != .JsxClosing { return false }
+    let tag = p.nodes[closing].child
+    !p.same_tag(p.nodes[opening].child, tag) && p.same_tag(outer, tag)
+}
+
+fn Parser.jsx_children(mut p: Parser, outer: u64) {
+    p.lists.push(.JsxChildren)
+    while true {
+        p.jsx_text(p.full)
+        match p.kind {
+            .JsxText | .JsxSpace => {
+                let (start, _) = lex_trivia(p.text, p.full, false)
+                p.push(Node { kind: p.kind, pos: p.full, end: p.end, start: std.num.min(start, p.end) })
+                p.jsx_text(p.end)
+            },
+            .OpenBrace => p.jsx_expression(false),
+            .Less => {
+                p.jsx_element(.Child)
+                if outer != 0 && p.top_kind() == .JsxElement && p.mismatched(p.top(), outer) { break }
+            },
+            _ => break,
+        }
+    }
+    p.lists.truncate(p.lists.len() - 1)
+}
+
+// Read the token after a tag: more JSX text inside an element, otherwise code.
+fn Parser.jsx_end(mut p: Parser, inside: bool) {
+    if p.kind != .Greater { p.error(p.start) }
+    else if inside { p.next() }
+    else { p.jsx_text(p.end) }
+}
+
+fn Parser.jsx_opening(mut p: Parser, inside: bool) {
+    let m = p.mark()
+    p.need(.Less)
+    if p.kind == .Greater {
+        p.jsx_text(p.end)
+        return p.close(m, .JsxOpeningFragment)
+    }
+    p.jsx_tag()
+    if !p.script && p.kind == .Less { p.bracketed(.TypeArguments, .Less, .Greater) }
+    let attributes = p.mark()
+    p.list(.JsxAttributes)
+    p.close(attributes, .Other)
+    if p.kind == .Greater {
+        p.jsx_text(p.end)
+        return p.close(m, .JsxOpening)
+    }
+    p.need(.Slash)
+    p.jsx_end(inside)
+    p.close(m, .JsxSelfClosing)
+}
+
+fn Parser.jsx_closing(mut p: Parser, tag: u64, inside: bool) {
+    let m = p.mark()
+    p.need(.LessSlash)
+    let same = true
+    if tag != 0 {
+        p.jsx_tag()
+        same = p.same_tag(tag, p.top())
+    }
+    p.jsx_end(inside || !same)
+    p.close(m, .JsxClosing)
+}
+
+fn Parser.jsx_word(mut p: Parser) {
+    if is_word(p.kind) {
+        let end = lex_name_rest(p.text, p.end, true)
+        if end > p.end {
+            p.kind = .Name
+            p.end = end
+        }
+    }
+    p.word()
+}
+
+// A name or a namespaced name such as xlink:href.
+fn Parser.jsx_name(mut p: Parser) -> bool {
+    let m = p.mark()
+    p.jsx_word()
+    if !p.take(.Colon) { return false }
+    p.jsx_word()
+    p.close(m, .Other)
+    true
+}
+
+fn Parser.jsx_tag(mut p: Parser) {
+    let m = p.mark()
+    let this = p.kind == .This && lex_byte(p.text, p.end) != '-'
+    if p.jsx_name() { return }
+    if this { p.nodes[p.top()].kind = .This }
+    while p.take(.Dot) { p.property(m, false) }
+}
+
+fn Parser.jsx_attribute(mut p: Parser) {
+    let m = p.mark()
+    if p.take(.OpenBrace) {
+        p.need(.Dots)
+        p.expression()
+        p.need(.CloseBrace)
+        return p.close(m, .Other)
+    }
+    let _ = p.jsx_name()
+    if p.kind == .Equals {
+        let from = p.end
+        let quote = lex_byte(p.text, from)
+        if quote is '\'' | '"' {
+            let (end, _) = lex_string(p.text, from, quote, true)
+            p.set(Lex { kind: .Str, start: from, end, newline: false }, from)
+        } else { p.next() }
+        match p.kind {
+            .Str => p.leaf(.Str),
+            .OpenBrace => p.jsx_expression(true),
+            .Less => p.jsx_element(.Value),
+            _ => p.error(p.start),
+        }
+    }
+    p.close(m, .JsxAttribute)
+}
+
+fn Parser.jsx_expression(mut p: Parser, inside: bool) {
+    let m = p.mark()
+    p.next()
+    if p.kind != .CloseBrace {
+        if !inside { let _ = p.take_leaf(.Dots) }
+        p.expression()
+    }
+    if inside { p.need(.CloseBrace) }
+    else if p.kind == .CloseBrace { p.jsx_text(p.end) }
+    else { p.error(p.start) }
+    p.close(m, .Other)
+}

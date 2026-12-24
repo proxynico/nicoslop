@@ -1,0 +1,217 @@
+namespace nicoslop
+
+@derive(Copy, Eq, Ord, Hash)
+struct WindowSlot { file: u64, list: u64, item: u64 }
+
+fn window_slot(o: Occ, item: u64) -> WindowSlot {
+    WindowSlot { file: o.file, list: o.list, item }
+}
+
+// Keep at most one window per stretch of the same list in each group.
+fn matching_windows(scans: Vec<Scan>) -> Vec<Vec<Occ>> {
+    let by_hash: Map<u64, Vec<Occ>> = Map.new()
+    for file in 0..scans.len() {
+        for window in scans[file].windows {
+            let o = window
+            o.file = file
+            by_hash.push_entry(o.norm, o)
+        }
+    }
+    let groups: Vec<Vec<Occ>> = []
+    for entry in move by_hash.into_entries() {
+        let windows = entry.1
+        if windows.len() < 2 { continue }
+        windows.sort_by_key { o => window_slot(o, o.first) }
+        let kept: Vec<Occ> = []
+        for o in windows {
+            if !kept.is_empty() {
+                let prev = kept[kept.len() - 1]
+                if prev.file == o.file && prev.list == o.list && o.first <= prev.last { continue }
+            }
+            kept.push(o)
+        }
+        if kept.len() >= 2 { groups.push(move kept) }
+    }
+    groups
+}
+
+// Each distinct norm identifies one group of matching windows.
+fn shared_predecessor(group: Vec<Occ>, at: Map<WindowSlot, Occ>) -> bool {
+    let norm = 0u64
+    for i in 0..group.len() {
+        let o = group[i]
+        if o.first == 0 { return false }
+        let .Some(prev) = at.lookup(window_slot(o, o.first - 1)) else { return false }
+        if i > 0 && prev.norm != norm { return false }
+        norm = prev.norm
+    }
+    true
+}
+
+fn group_lines(scans: Vec<Scan>, o: Occ) -> u64 {
+    let p = place_of(scans, o)
+    p.last - p.first + 1
+}
+
+// When one copy ends, keep following every branch that still has two copies.
+fn merge_runs(scans: Vec<Scan>) -> Vec<Vec<Occ>> {
+    let groups = matching_windows(scans)
+    let at: Map<WindowSlot, Occ> = Map.new()
+    for group in groups {
+        for o in group { at.insert(window_slot(o, o.first), o) }
+    }
+    let merged: Vec<Vec<Occ>> = []
+    for group in move groups {
+        if shared_predecessor(group, at) { continue }
+        let runs: Vec<Vec<Occ>> = [move group]
+        let offset = 1u64
+        while !runs.is_empty() {
+            let longer: Vec<Vec<Occ>> = []
+            for run in move runs {
+                let branches: Map<u64, Vec<Occ>> = Map.new()
+                for o in run {
+                    let .Some(next) = at.lookup(window_slot(o, o.first + offset)) else { continue }
+                    let extended = o
+                    extended.last = next.last
+                    extended.end = next.end
+                    branches.push_entry(next.norm, extended)
+                }
+                let continues = false
+                for entry in move branches.into_entries() {
+                    let branch = entry.1
+                    if branch.len() < 2 { continue }
+                    if branch.len() == run.len() { continues = true }
+                    longer.push(move branch)
+                }
+                if !continues && (run.any { o => group_lines(scans, o) >= MIN_LINES }) {
+                    merged.push(move run)
+                }
+            }
+            runs = move longer
+            offset += 1
+        }
+    }
+    merged
+}
+
+fn group_mass(group: Vec<Occ>) -> u64 {
+    let size = 0u64
+    for o in group { size = std.num.max(size, o.end - o.start) }
+    size * (group.len() - 1)
+}
+
+// At least half this copy lies inside a single place in the outer group.
+// For exact matches, a shorter stretch shared by more files can't cover a longer one.
+fn group_covers(outer: Vec<Occ>, o: Occ, loose: bool) -> bool {
+    let size = o.end - o.start
+    for p in outer {
+        if p.file != o.file || (!loose && p.end - p.start < size) { continue }
+        let start = std.num.max(p.start, o.start)
+        let end = std.num.min(p.end, o.end)
+        if end > start && (end - start) * 2 >= size { return true }
+    }
+    false
+}
+
+fn group_reported(groups: Vec<Vec<Occ>>, group: Vec<Occ>, loose: bool) -> bool {
+    groups.any { outer => group.all { o => group_covers(outer, o, loose) } }
+}
+
+priv fn ranked_groups(move groups: Vec<Vec<Occ>>, keep_covered: bool, loose: bool, exact: Vec<Vec<Occ>>) -> Vec<Vec<Occ>> {
+    groups.sort_by { a, b => group_mass(b).cmp(group_mass(a)) }
+    if keep_covered { return move groups }
+    let kept: Vec<Vec<Occ>> = []
+    for group in move groups {
+        if !group_reported(exact, group, loose) && !group_reported(kept, group, loose) {
+            kept.push(move group)
+        }
+    }
+    kept
+}
+
+fn same_copy(a: Occ, b: Occ) -> bool {
+    a.file == b.file && a.start == b.start && a.end == b.end
+}
+
+fn has_copy(group: Vec<Occ>, o: Occ) -> bool {
+    group.any { p => same_copy(p, o) }
+}
+
+// A chain of matches doesn't make its two ends alike.
+fn fits_group(scans: Vec<Scan>, exact: Vec<Vec<Occ>>, o: Occ, group: Vec<Occ>) -> bool {
+    for p in group {
+        if (exact.any { g => group_covers(g, o, true) && group_covers(g, p, true) }) { return false }
+        if !similar_pair(scans, o, p) { return false }
+    }
+    true
+}
+
+fn pair_size(pair: (Occ, Occ)) -> u64 {
+    std.num.max(pair.0.end - pair.0.start, pair.1.end - pair.1.start)
+}
+
+fn loose_groups(scans: Vec<Scan>, exact: Vec<Vec<Occ>>, touching: Set<str>) -> Vec<Vec<Occ>> {
+    let pairs = similar_pairs(scans, touching)
+    pairs.sort_by { a, b => pair_size(b).cmp(pair_size(a)) }
+    let groups: Vec<Vec<Occ>> = []
+    for pair in pairs {
+        let a = pair.0
+        let b = pair.1
+        if same_copy(a, b) || group_lines(scans, a) < MIN_LOOSE_LINES || group_lines(scans, b) < MIN_LOOSE_LINES { continue }
+        if (groups.any { g => has_copy(g, a) && has_copy(g, b) }) { continue }
+        let joined = for group in mut groups {
+            let has_a = has_copy(group, a)
+            if !has_a && !has_copy(group, b) { continue }
+            let other = if has_a { b } else { a }
+            if fits_group(scans, exact, other, group) {
+                group.push(other)
+                break true
+            }
+        } else { false }
+        if !joined && fits_group(scans, exact, b, [a]) { groups.push([a, b]) }
+    }
+    groups
+}
+
+fn copy_text(scans: Vec<Scan>, o: Occ) -> str {
+    let text = ""
+    for i in o.start..o.end {
+        if i > o.start { text.push("\u{1}") }
+        text.push(token_text(scans[o.file], i))
+    }
+    text
+}
+
+fn make_cluster(scans: Vec<Scan>, group: Vec<Occ>, loose: bool) -> Cluster {
+    let places = group.map { o => place_of(scans, o) }
+    let lines = 0u64
+    for p in places { lines = std.num.max(lines, p.last - p.first + 1) }
+    let kind = "loosely_similar"
+    if !loose {
+        kind = "identical"
+        let first = copy_text(scans, group[0])
+        for i in 1..group.len() {
+            if copy_text(scans, group[i]) != first {
+                kind = "nearly_identical"
+                break
+            }
+        }
+    }
+    Cluster { kind: move kind, lines, places: move places }
+}
+
+@derive(Copy)
+enum Scope { Report, Draft, Before }
+
+fn clusters(scans: Vec<Scan>, scope: Scope, touching: Set<str>) -> Vec<Cluster> {
+    let keep_covered = scope is .Draft
+    let exact = ranked_groups(merge_runs(scans), keep_covered, false, [])
+    let result = exact.map { group => make_cluster(scans, group, false) }
+    if !(scope is .Before) {
+        let similar = loose_groups(scans, exact, touching)
+        for group in ranked_groups(move similar, keep_covered, true, exact) {
+            result.push(make_cluster(scans, group, true))
+        }
+    }
+    result
+}
