@@ -17,13 +17,13 @@ enum Kind {
     Module, Namespace, Of, Out, Override, Readonly, Require, Satisfies, Set, Type, Unique, Using, TypeWord,
 
     Other, JsDoc, JsDocOptional, JsDocFunction,
-    SourceFile, Block, ModuleBlock, CaseBlock, CaseClause, CatchClause, Iteration, IfStatement,
+    SourceFile, Block, ModuleBlock, ModuleDeclaration, CaseBlock, CaseClause, CatchClause, Iteration, IfStatement,
     VarList, BlockList, Variable, Parameter, TypeParameter, ObjectBinding, ArrayBinding, BindingElement,
     FunctionDeclaration, FunctionExpression, ArrowFunction, Method, AccessorDeclaration, Signature, FunctionType, ParenthesizedType,
     ClassDeclaration, ClassExpression, InterfaceDeclaration, TypeAlias, EnumDeclaration, EnumMember, TypeLiteral, Property,
     PropertyAssignment, Shorthand, ObjectLiteral, ArrayLiteral, Binary, Conditional, Operand, Instantiation,
     PropertyAccess, QualifiedName, TypeReference,
-    ImportDeclaration, ImportEquals, ImportClause, NamespaceImport, ImportSpecifier, ExportSpecifier, ExportFrom, ExportAssignment, LooseExport,
+    ImportDeclaration, ImportEquals, ExternalModule, ImportClause, NamespaceImport, ImportSpecifier, ExportSpecifier, ExportFrom, ExportLocal, NoDeclaration,
     JsxElement, JsxFragment, JsxOpening, JsxOpeningFragment, JsxSelfClosing, JsxClosing, JsxAttribute
 }
 

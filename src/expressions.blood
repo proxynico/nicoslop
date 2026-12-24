@@ -459,7 +459,7 @@ fn Parser.primary(mut p: Parser) {
             if p.kind == .Class { p.class(m, false, .ClassExpression) }
             else {
                 p.error(p.full)
-                p.close(m, .Other)
+                p.close(m, .NoDeclaration)
             }
         },
         .New => {

@@ -218,6 +218,7 @@ fn Parser.function_block(mut p: Parser, flow: Flow, open: bool) {
 // A member of a type may end with a comma instead of a semicolon.
 fn Parser.function_rest(mut p: Parser, m: Mark, flow: Flow, typed: bool, kind: Kind) {
     p.type_parameters()
+    if flow.exported { p.context.awaits = true }
     let parameters = p.parameters(.Parameters, flow)
     if p.take(.Colon) { p.return_type() }
     if p.kind == .OpenBrace || kind == .FunctionExpression || !((typed && p.take(.Comma)) || p.take_semicolon()) { p.function_block(flow, false) }
@@ -308,8 +309,7 @@ fn Parser.declaration(mut p: Parser) {
                 p.identifier(is_binding(p.kind))
                 p.role(.Name)
             }
-            if modifiers.exported { p.context.awaits = true }
-            p.function_rest(m, Flow { yields: generator, awaits: modifiers.async }, false, .FunctionDeclaration)
+            p.function_rest(m, Flow { yields: generator, awaits: modifiers.async, exported: modifiers.exported }, false, .FunctionDeclaration)
         },
         .Class => p.class(m, modifiers.exported, .ClassDeclaration),
         .Interface => {
@@ -345,7 +345,7 @@ fn Parser.declaration(mut p: Parser) {
         .Export => p.export(m),
         _ => {
             p.error(p.full)
-            p.close(m, .LooseExport)
+            p.close(m, .NoDeclaration)
         },
     }
     p.context = saved
@@ -486,7 +486,7 @@ fn Parser.module(mut p: Parser, m: Mark) {
         p.role(.Name)
         p.module_rest()
     }
-    p.close(m, .Other)
+    p.close(m, .ModuleDeclaration)
 }
 
 // namespace A.B.C { } nests a namespace for each dot.
@@ -526,7 +526,7 @@ fn Parser.import(mut p: Parser, m: Mark) {
             p.next()
             p.module_name()
             p.need(.CloseParen)
-            p.close(inner, .Other)
+            p.close(inner, .ExternalModule)
         } else { p.entity_name(false) }
         p.semicolon()
         return p.close(m, .ImportEquals)
@@ -623,14 +623,14 @@ fn Parser.export(mut p: Parser, m: Mark) {
         p.need(.Namespace)
         p.name()
         p.semicolon()
-        return p.close(m, .LooseExport)
+        return p.close(m, .NoDeclaration)
     }
     p.context.awaits = true
     if p.kind is .Default | .Equals {
         p.next()
         p.assignment(true)
         p.semicolon()
-        return p.close(m, .ExportAssignment)
+        return p.close(m, .ExportLocal)
     }
     let _ = p.take(.Type)
     let inner = p.mark()
@@ -651,5 +651,5 @@ fn Parser.export(mut p: Parser, m: Mark) {
         if p.kind is .With | .Assert && !p.newline { p.with_attributes() }
     }
     p.semicolon()
-    p.close(m, if from { .ExportFrom } else { .Other })
+    p.close(m, if from { .ExportFrom } else { .ExportLocal })
 }

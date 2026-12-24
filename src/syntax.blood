@@ -20,16 +20,16 @@ struct Mark { pos: u64, base: u64 }
 @derive(Copy)
 struct Context { no_in: bool = false, yields: bool = false, awaits: bool = false, decorated: bool = false, no_conditional: bool = false }
 
-// Whether a function makes `yield` and `await` operators.
+// Whether a function makes `yield` and `await` operators. Exporting it makes `await` one in its parameters' decorators.
 @derive(Copy)
-struct Flow { yields: bool = false, awaits: bool = false }
+struct Flow { yields: bool = false, awaits: bool = false, exported: bool = false }
 
 // What the modifiers belong to decides which of them can appear.
 @derive(Copy, Eq)
 enum Modified { Declaration, ClassMember, TypeMember, TypeParameter }
 
 @derive(Copy)
-struct Save { token: Lex, full: u64, nodes: u64, stack: u64, errors: u64, error_at: u64 }
+struct Save { token: Lex, full: u64, nodes: u64, stack: u64, decorated: u64, errors: u64, error_at: u64 }
 
 // TypeScript's own grammar and error recovery, so a copy found by reading a
 // finished file is also found in a draft that doesn't parse. A finished node waits
@@ -40,7 +40,9 @@ struct Parser {
     kind: Kind, start: u64, end: u64, newline: bool, full: u64,
     nodes: Vec<Node>, stack: Vec<u64>, lists: Vec<List>, context: Context,
     outer_await: bool = false, errors: u64 = 0, error_at: u64 = 0,
-    not_arrow: Set<u64>, await_name: bool = false, import_meta: bool = false
+    not_arrow: Set<u64>, await_name: bool = false, import_meta: bool = false,
+    // Parameters with decorators, which a second reading for `await` keeps.
+    decorated: Vec<u64> = []
 }
 
 fn is_word(kind: Kind) -> bool { kind >= .Name && kind <= .TypeWord }
@@ -72,13 +74,14 @@ fn Parser.next(mut p: Parser) { p.set(p.peek(), p.end) }
 
 fn Parser.save(p: Parser) -> Save {
     let token = Lex { kind: p.kind, start: p.start, end: p.end, newline: p.newline }
-    Save { token, full: p.full, nodes: p.nodes.len(), stack: p.stack.len(), errors: p.errors, error_at: p.error_at }
+    Save { token, full: p.full, nodes: p.nodes.len(), stack: p.stack.len(), decorated: p.decorated.len(), errors: p.errors, error_at: p.error_at }
 }
 
 fn Parser.restore(mut p: Parser, s: Save) {
     p.set(s.token, s.full)
     p.nodes.truncate(s.nodes)
     p.stack.truncate(s.stack)
+    p.decorated.truncate(s.decorated)
     p.errors = s.errors
     p.error_at = s.error_at
 }

@@ -250,6 +250,14 @@ const script = 'const x = await / rates.a / 2;\n' + calls;
 for (const line of ['export as namespace Lib;', 'const mod = import.source("./m");', 'export @dec;']) {
   copy('not a module: ' + line, line + '\n' + script, script, 6);
 }
+// A module can still use `await` as the name of a parameter or type.
+for (const head of ['export const total = (await: unknown, rows: number[]): await is string => {', 'export const o = { total(await: unknown, rows: number[]): await is string {',
+  'export const total = (await: number, rows: number[], first = await) => {', 'export default [function (await: number, rows: number[], first = await) {',
+  'export function total<await>(rows: number[]) {', 'import "x";\nfunction total<await>(await: number, rows: number[], first = await) {',
+  'export {}; class A { first(x = await) {} total(@dec((await: T) => await) rows: number[]) {']) {
+  const named = source.replace(/.*/, head);
+  copy(head, named, named.replace(/\bawait\b/g, 'item').replaceAll('rows', 'entries'), 6, 'nearly_identical');
+}
 copy('statements read twice', 'import a from "a";\nawait@ a();\n' + source, 'export {};', 0, 'none');
 
 test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {

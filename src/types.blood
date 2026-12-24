@@ -373,8 +373,24 @@ fn Parser.parameter_list(mut p: Parser, list: List, flow: Flow) -> bool {
     whole
 }
 
+// A parameter's decorators run outside its function, where `await` can be an operator. As TypeScript does, keep the
+// first reading of one that doesn't use it there, so that a function inside the decorator may still name a parameter `await`.
+fn Parser.kept_parameter(mut p: Parser) -> bool {
+    for id in p.decorated {
+        let n = p.nodes[id]
+        if n.pos != p.full || p.loose_await(id) { continue }
+        p.stack.push(id)
+        p.set(lex(p.text, n.end, p.jsx), n.end)
+        return true
+    }
+    false
+}
+
 fn Parser.parameter(mut p: Parser, tentative: bool) -> bool {
     let m = p.mark()
+    let decorated = p.kind == .At
+    if decorated && p.kept_parameter() { return true }
+    let errors = p.errors
     let saved = p.context
     p.context.awaits = p.outer_await
     let modifiers = p.modifiers(.Declaration)
@@ -392,9 +408,10 @@ fn Parser.parameter(mut p: Parser, tentative: bool) -> bool {
         p.role(.Name)
         let _ = p.take_leaf(.Question)
         let _ = p.annotation()
-        let _ = p.initializer()
+        if p.initializer() { decorated = false }
     }
     p.close(m, .Parameter)
+    if decorated && p.errors == errors { p.decorated.push(p.top()) }
     true
 }
 
@@ -436,7 +453,10 @@ fn Parser.type_or_predicate(mut p: Parser) {
     let m = p.mark()
     let predicate = p.is_name(p.kind) && p.attempt(starts_predicate)
     p.any_type()
-    if predicate { p.close(m, .Other) }
+    if predicate {
+        p.close(m, .Other)
+        p.role(.Type)
+    }
 }
 
 fn Parser.type_members(mut p: Parser) {
