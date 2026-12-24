@@ -242,6 +242,14 @@ copy('regex in a case', 'switch (key) { case 1: {}\n/foo`bar/.test(s); }\n' + so
 for (const broken of ['  }\n});', 'const p = {\n  a: [1, (2,\n};', '<<<<<<< HEAD', '@dec\nawait! 1']) {
   beforeTwin('unfinished ' + broken, broken);
 }
+for (const name of ['col·leccio', 'リスト・合計', 'row＿list', 'cafe\\u0301']) {
+  copy('a local called ' + name, source.replaceAll('rows', name), twin, 6, 'nearly_identical');
+}
+beforeTwin('escaped type import', 'import \\u0074ype { Foo } from "./x";\nconst x = await /foo`bar/.test(s);');
+const script = 'const x = await / rates.a / 2;\n' + calls;
+for (const line of ['export as namespace Lib;', 'const mod = import.source("./m");', 'export @dec;']) {
+  copy('not a module: ' + line, line + '\n' + script, script, 6);
+}
 copy('statements read twice', 'import a from "a";\nawait@ a();\n' + source, 'export {};', 0, 'none');
 
 test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {

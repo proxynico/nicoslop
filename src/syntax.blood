@@ -2,7 +2,7 @@ namespace nicoslop
 
 // What a node is to its parent, where the parent's kind alone doesn't say.
 @derive(Copy, Eq)
-enum Role { None, Name, Property, Item }
+enum Role { None, Name, Property, Item, Type }
 
 // A node covers the whitespace and comments before it. Code missing from a draft
 // leaves an empty node. Node 0 stands for no node.

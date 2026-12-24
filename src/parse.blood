@@ -9,13 +9,15 @@ struct Item { start: u64, end: u64 }
 // `await` outside a function is an operator only in a module, which isn't known until the whole file is read.
 fn Parser.loose_await(p: Parser, id: u64) -> bool {
     let n = p.nodes[id]
-    if n.kind == .Name { return n.role != .Name && n.end > n.start && identifier_name(p.text[n.start..n.end]) == "await" }
-    if n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .Signature | .FunctionType | .TypeReference
-        | .ModuleBlock | .EnumDeclaration | .InterfaceDeclaration | .TypeAlias | .ImportDeclaration | .ImportEquals | .ExportSpecifier { return false }
+    if n.kind == .Name { return !(n.role is .Name | .Property) && n.end > n.start && identifier_name(p.text[n.start..n.end]) == "await" }
+    if n.role == .Type || n.kind is .Signature | .ModuleBlock | .EnumDeclaration | .InterfaceDeclaration | .TypeAlias | .ImportDeclaration
+        | .ImportEquals | .ExportSpecifier | .ExportFrom | .ExportAssignment | .LooseExport { return false }
     let child = n.child
     while child != 0 {
-        if p.nodes[child].kind == .Declare { return false }
-        if !(p.nodes[child].kind == .Block && n.kind is .Method | .AccessorDeclaration) && p.loose_await(child) { return true }
+        let kind = p.nodes[child].kind
+        let body = kind == .Arrow || (kind == .Block && n.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .Method | .AccessorDeclaration)
+        if body || kind == .Declare { return false }
+        if p.loose_await(child) { return true }
         child = p.nodes[child].next
     }
     false
@@ -25,6 +27,8 @@ fn Parser.is_module(p: Parser) -> bool {
     if p.import_meta { return true }
     for id in p.stack {
         let n = p.nodes[id]
+        // `export as namespace N`, or an `export` with nothing to export, doesn't make a file a module.
+        if n.kind == .LooseExport { continue }
         let first = lex(p.text, n.pos, p.jsx).kind
         if n.kind == .ImportDeclaration || first == .Export { return true }
         let child = n.child

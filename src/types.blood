@@ -54,6 +54,7 @@ fn Parser.any_type(mut p: Parser) {
             p.close(m, .Other)
         }
     }
+    p.role(.Type)
     p.context = saved
 }
 
@@ -256,7 +257,7 @@ fn Parser.entity_name(mut p: Parser, reserved: bool) {
     if reserved { p.word() } else { p.name() }
     while p.take(.Dot) {
         if p.kind == .Less { break }
-        p.after_dot(false)
+        if reserved || p.kind == .PrivateName || p.is_name(p.kind) { p.after_dot(false) } else { p.name() }
         p.close(m, .QualifiedName)
     }
 }

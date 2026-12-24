@@ -23,7 +23,7 @@ enum Kind {
     ClassDeclaration, ClassExpression, InterfaceDeclaration, TypeAlias, EnumDeclaration, EnumMember, TypeLiteral, Property,
     PropertyAssignment, Shorthand, ObjectLiteral, ArrayLiteral, Binary, Conditional, Operand, Instantiation,
     PropertyAccess, QualifiedName, TypeReference,
-    ImportDeclaration, ImportEquals, ImportClause, NamespaceImport, ImportSpecifier, ExportSpecifier, ExportFrom,
+    ImportDeclaration, ImportEquals, ImportClause, NamespaceImport, ImportSpecifier, ExportSpecifier, ExportFrom, ExportAssignment, LooseExport,
     JsxElement, JsxFragment, JsxOpening, JsxOpeningFragment, JsxSelfClosing, JsxClosing, JsxAttribute
 }
 
@@ -140,22 +140,34 @@ fn lex_escape(s: str, at: u64) -> Option<std.text.Decoded> {
     .Some(std.text.Decoded { c, len: i - at + if braces { 1 } else { 0 } })
 }
 
+// The width of the character or \u escape here if `ranges` allows it in a name, or 0.
+fn lex_letter(s: str, at: u64, ranges: [u32]) -> u64 {
+    let c = lex_byte(s, at)
+    if std.text.is_ascii_alpha(c) || c is '_' | '$' { return 1 }
+    if c < 128 && c != '\\' && !std.text.is_ascii_digit(c) { return 0 }
+    let .Some(d) = if c == '\\' { lex_escape(s, at) } else { Option.Some(std.text.decode_char(s, at)) } else { return 0 }
+    if d.c is '_' | '$' { return d.len }
+    let low = 0u64
+    let high = ranges.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if d.c > ranges[middle * 2 + 1] { low = middle + 1 } else { high = middle }
+    }
+    if low * 2 < ranges.len() && d.c >= ranges[low * 2] { d.len } else { 0 }
+}
+
 // The end of the name here, or its start when no name begins here.
-fn lex_name(s: str, from: u64, jsx: bool) -> u64 {
+fn lex_name(s: str, from: u64) -> u64 {
+    let first = lex_letter(s, from, NAME_START)
+    if first == 0 { from } else { lex_name_rest(s, from + first, false) }
+}
+
+fn lex_name_rest(s: str, from: u64, jsx: bool) -> u64 {
     let i = from
-    while i < s.len() {
-        let c = s.byte(i)
-        if std.text.is_ascii_alpha(c) || c is '_' | '$' || (i > from && std.text.is_ascii_digit(c)) || (jsx && c == '-') {
-            i += 1
-            continue
-        }
-        if c < 128 && c != '\\' { break }
-        let .Some(d) = if c == '\\' { lex_escape(s, i) } else { Option.Some(std.text.decode_char(s, i)) } else { break }
-        // An accent or vowel sign belongs to the letter before it.
-        let part = std.text.is_alphabetic(d.c) || d.c is '_' | '$' ||
-            (i > from && (std.text.is_alphanumeric(d.c) || (c >= 128 && std.text.prev_grapheme(s, i + d.len) < i)))
-        if !part { break }
-        i += d.len
+    while true {
+        let width = if jsx && lex_byte(s, i) == '-' { 1u64 } else { lex_letter(s, i, NAME_PART) }
+        if width == 0 { break }
+        i += width
     }
     i
 }
@@ -179,9 +191,12 @@ fn lex_number(s: str, from: u64) -> u64 {
         i = lex_digits(s, i + 2, base)
         return if lex_byte(s, i) == 'n' { i + 1 } else { i }
     }
-    i = lex_digits(s, i, 10)
-    // An old octal literal such as 017 ends before a decimal point.
-    if s.byte(from) == '0' && i > from + 1 && lex_digits(s, from, 8) == i && !s[from..i].contains("_") { return i }
+    let legacy = s.byte(from) == '0' && std.text.is_ascii_digit(lex_byte(s, from + 1))
+    if legacy {
+        while std.text.is_ascii_digit(lex_byte(s, i)) { i += 1 }
+        // An old octal literal such as 017 ends before a decimal point.
+        if lex_digits(s, from, 8) >= i { return i }
+    } else { i = lex_digits(s, i, 10) }
     let whole = i
     if lex_byte(s, i) == '.' { i = lex_digits(s, i + 1, 10) }
     if lex_byte(s, i) is 'e' | 'E' {
@@ -189,8 +204,10 @@ fn lex_number(s: str, from: u64) -> u64 {
         if lex_byte(s, i) is '+' | '-' { i += 1 }
         i = lex_digits(s, i, 10)
     }
-    if lex_byte(s, i) == 'n' && (i == whole || lex_name(s, i, false) == i + 1) { i += 1 }
-    i
+    // TypeScript reads the invalid 3nn and 1.5n as one number, and 08n as two tokens.
+    if legacy { return i }
+    if lex_byte(s, i) == 'n' && i == whole { i += 1 }
+    if lex_byte(s, i) == 'n' && lex_name(s, i) == i + 1 { i + 1 } else { i }
 }
 
 // A template piece ends at the closing backtick or after an interpolation opener.
@@ -220,8 +237,10 @@ fn lex_regex(s: str, from: u64) -> u64 {
             i += 1
             if i >= s.len() || lex_break(s, i) { break }
         } else if c == '/' && !bracket {
-            // Flags may begin with a digit, as in the date 04/09/25.
-            return lex_name(s, lex_digits(s, i + 1, 10), false)
+            // Flags may begin with a digit, as in the date 04/09/25, but never use an escape.
+            i += 1
+            while lex_byte(s, i) != '\\' && lex_letter(s, i, NAME_PART) > 0 { i += lex_letter(s, i, NAME_PART) }
+            return i
         } else if c == '[' { bracket = true }
         else if c == ']' { bracket = false }
         i += 1
@@ -317,9 +336,9 @@ fn lex(s: str, from: u64, jsx: bool) -> Lex {
         return Lex { kind: if more { .TemplateHead } else { .Template }, start, end, newline }
     }
     if c == '#' && lex_byte(s, start + 1) != '!' {
-        return Lex { kind: .PrivateName, start, end: lex_name(s, start + 1, false), newline }
+        return Lex { kind: .PrivateName, start, end: lex_name(s, start + 1), newline }
     }
-    let end = lex_name(s, start, false)
+    let end = lex_name(s, start)
     if end > start {
         let word: view str = s[start..end]
         return Lex { kind: keyword(word), start, end, newline }

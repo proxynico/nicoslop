@@ -76,9 +76,9 @@ fn Bindings.is_local(b: Bindings, assumed: Set<str>, name: str, at: Node) -> boo
 fn Parser.is_fixed(p: Parser, n: Node) -> bool {
     let owner = p.nodes[n.parent]
     match owner.kind {
-        .PropertyAccess | .PropertyAssignment | .Property | .Method | .AccessorDeclaration | .EnumMember | .JsxAttribute => n.role == .Name,
+        .PropertyAccess | .PropertyAssignment | .Property | .Method | .AccessorDeclaration | .EnumMember => n.role == .Name,
         .BindingElement => n.role == .Property || (p.nodes[owner.parent].kind == .ObjectBinding && p.named(n.parent, .Property) == 0),
-        .QualifiedName | .Shorthand | .JsxOpening | .JsxSelfClosing | .JsxClosing | .TypeReference | .Instantiation | .ImportSpecifier | .ExportSpecifier => true,
+        .QualifiedName | .Shorthand | .JsxOpening | .JsxSelfClosing | .JsxClosing | .JsxAttribute | .TypeReference | .Instantiation | .ImportSpecifier | .ExportSpecifier => true,
         _ => false,
     }
 }

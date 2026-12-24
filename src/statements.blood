@@ -345,7 +345,7 @@ fn Parser.declaration(mut p: Parser) {
         .Export => p.export(m),
         _ => {
             p.error(p.full)
-            p.close(m, .Other)
+            p.close(m, .LooseExport)
         },
     }
     p.context = saved
@@ -483,6 +483,7 @@ fn Parser.module(mut p: Parser, m: Mark) {
         if p.kind == .OpenBrace { p.module_block() } else { p.semicolon() }
     } else {
         p.name()
+        p.role(.Name)
         p.module_rest()
     }
     p.close(m, .Other)
@@ -493,13 +494,14 @@ fn Parser.module_rest(mut p: Parser) {
     if !p.take(.Dot) { return p.module_block() }
     let m = p.mark()
     p.word()
+    p.role(.Name)
     p.module_rest()
     p.close(m, .Other)
 }
 
-fn Parser.last_word(p: Parser, depth: u64) -> view str {
-    let n = p.nodes[p.stack[p.stack.len() - 1 - depth]]
-    if n.kind == .Name { p.text[n.start..n.end] } else { "" }
+fn Parser.last_word(p: Parser) -> str {
+    let n = p.nodes[p.top()]
+    if n.kind == .Name { identifier_name(p.text[n.start..n.end]) } else { "" }
 }
 
 fn Parser.import(mut p: Parser, m: Mark) {
@@ -507,8 +509,8 @@ fn Parser.import(mut p: Parser, m: Mark) {
     let clause = p.mark()
     let named = p.is_name(p.kind)
     if named { p.name() }
-    let typed = named && p.last_word(0) == "type" && (p.kind != .From || p.peek().kind is .From | .Equals) && (p.is_name(p.kind) || p.kind is .Star | .OpenBrace)
-    let deferred = named && !typed && p.last_word(0) == "defer" &&
+    let typed = named && p.last_word() == "type" && (p.kind != .From || p.peek().kind is .From | .Equals) && (p.is_name(p.kind) || p.kind is .Star | .OpenBrace)
+    let deferred = named && !typed && p.last_word() == "defer" &&
         (if p.kind == .From { p.peek().kind != .Str } else { !(p.kind is .Comma | .Equals) })
     if typed || deferred {
         p.drop_node(0)
@@ -583,7 +585,7 @@ fn Parser.specifier(mut p: Parser, kind: Kind) {
     let m = p.mark()
     p.export_name()
     let renames = true
-    if p.last_word(0) == "type" {
+    if p.last_word() == "type" {
         let typed = false
         if p.kind == .As {
             renames = false
@@ -617,18 +619,18 @@ fn Parser.specifier(mut p: Parser, kind: Kind) {
 
 fn Parser.export(mut p: Parser, m: Mark) {
     p.next()
-    p.context.awaits = true
     if p.take(.As) {
         p.need(.Namespace)
         p.name()
         p.semicolon()
-        return p.close(m, .Other)
+        return p.close(m, .LooseExport)
     }
+    p.context.awaits = true
     if p.kind is .Default | .Equals {
         p.next()
         p.assignment(true)
         p.semicolon()
-        return p.close(m, .Other)
+        return p.close(m, .ExportAssignment)
     }
     let _ = p.take(.Type)
     let inner = p.mark()

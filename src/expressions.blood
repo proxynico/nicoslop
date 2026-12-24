@@ -229,7 +229,10 @@ fn Parser.arrow(mut p: Parser, ahead: Arrow, arrows: bool) -> bool {
     if !certain && p.kind != .Arrow && (jsdoc || p.kind != .OpenBrace) { return false }
     let body = p.kind is .Arrow | .OpenBrace
     if !p.take_leaf(.Arrow) { p.error(p.start) }
-    if body { p.arrow_body(flow, arrows) } else { p.name() }
+    if body { p.arrow_body(flow, arrows) } else {
+        p.name()
+        p.role(.Name)
+    }
     if !arrows && typed && p.kind != .Colon { return false }
     p.close_function(m, .ArrowFunction, parameters)
     true
@@ -307,8 +310,8 @@ fn Parser.left_side(mut p: Parser) {
     else if after == .Dot {
         p.next()
         p.next()
-        if p.text[p.start..p.end] != "defer" { p.import_meta = true }
         p.word()
+        if p.last_word() == "meta" { p.import_meta = true }
         p.close(m, .Other)
     } else if p.kind == .Super {
         p.leaf(.Super)
@@ -555,7 +558,8 @@ fn Parser.jsx_text(mut p: Parser, from: u64) { p.set(lex_jsx_text(p.text, from),
 fn Parser.same_tag(p: Parser, a: u64, b: u64) -> bool {
     let x = p.nodes[a]
     let y = p.nodes[b]
-    if x.kind != y.kind || p.text[x.start..if x.child == 0 { x.end } else { x.start }] != p.text[y.start..if y.child == 0 { y.end } else { y.start }] { return false }
+    if x.kind != y.kind || (x.child == 0) != (y.child == 0) { return false }
+    if x.child == 0 && identifier_name(p.text[x.start..x.end]) != identifier_name(p.text[y.start..y.end]) { return false }
     let i = x.child
     let j = y.child
     while i != 0 && j != 0 {
@@ -676,7 +680,7 @@ fn Parser.jsx_closing(mut p: Parser, tag: u64, inside: bool) {
 
 fn Parser.jsx_word(mut p: Parser) {
     if is_word(p.kind) {
-        let end = lex_name(p.text, p.end, true)
+        let end = lex_name_rest(p.text, p.end, true)
         if end > p.end {
             p.kind = .Name
             p.end = end
@@ -712,7 +716,6 @@ fn Parser.jsx_attribute(mut p: Parser) {
         return p.close(m, .Other)
     }
     let _ = p.jsx_name()
-    p.role(.Name)
     if p.kind == .Equals {
         let from = p.end
         let quote = lex_byte(p.text, from)
