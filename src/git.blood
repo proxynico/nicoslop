@@ -75,12 +75,16 @@ fn together(asked: str) -> Option<Comparison> needs { std.sys.Process, std.sys.F
     let diff = change_args(["--no-relative", "--end-of-options", "HEAD", "--"])
     let list: Vec<str> = ["--no-literal-pathspecs", "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--full-name", "--", ":/"]
     for args in [refs, diff, list] { commands.push(git_command(".", args) ?? return .None) }
-    let results = std.sys.run_capture_batch(commands, 3) ?? return .None
+    // Without origin/HEAD, origin/main is the next default. Asking about both saves a round.
+    if asked.is_empty() { commands.push(git_command(".", ["rev-parse", "--show-toplevel", "--revs-only", "HEAD...origin/main"]) ?? return .None) }
+    let results = std.sys.run_capture_batch(commands, 4) ?? return .None
     if !(results.all { r => r.status is .Code(0) && !r.truncated }) { return .None }
-    // A symmetric range prints both tips and each merge base prefixed with ^.
+    // A symmetric range prints both tips and each merge base prefixed with ^. Git leaves out a name it can't find.
     let lines = std.text.from_utf8_lossy(results[0].stdout).split("\n")
-    if lines.len() != (if asked.is_empty() { 6 } else { 5 }) || !lines[3].starts_with("^") { return .None }
-    let base = if asked.is_empty() { lines[4].clone() } else { asked.clone() }
+    let next = asked.is_empty() && lines.len() == 2
+    if next { lines = std.text.from_utf8_lossy(results[3].stdout).split("\n") }
+    if lines.len() != (if asked.is_empty() && !next { 6 } else { 5 }) || !lines[3].starts_with("^") { return .None }
+    let base = if next { "origin/main" } else if asked.is_empty() { lines[4].clone() } else { asked.clone() }
     if base.is_empty() || base.starts_with("^") { return .None }
     let since = lines[3][1..].clone()
     let changes: Option<str> = if lines[2] == since { .Some(std.text.from_utf8_lossy(results[1].stdout)) } else { .None }
@@ -379,7 +383,9 @@ fn git_patches(root: str, since: str, paths: [Change]) -> Map<str, str> needs { 
 }
 
 fn file_patch(root: str, since: str, old: str, before: Scan, after: Scan, patches: Map<str, str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    if old == after.path && !before.path.is_empty() && patches.get_view(old) is .Some(patch) {
+    // Git drops carriage returns when it compares one file, but can keep them when it compares several.
+    let plain = !before.text.contains("\r") && !after.text.contains("\r")
+    if plain && old == after.path && !before.path.is_empty() && patches.get_view(old) is .Some(patch) {
         let index = "index ${blob_id(before.text)}..${blob_id(after.text)} "
         if patch.matches_at((patch.find("\n") ?? 0) + 1, index) { return patch.to_owned() }
     }
