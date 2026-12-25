@@ -194,7 +194,7 @@ fn git_read_source(root: str, path: str) -> Option<Source> needs { std.sys.Fs } 
 }
 
 // Ask Git once for both the comparison set and new files in a change.
-fn source_paths(root: str, listing: Option<str>) -> (Vec<str>, Vec<Change>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+fn source_paths(root: str, listing: Option<str>, changes: Vec<Change>) -> (Vec<str>, Vec<Change>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
     let raw = listing ?? git_text(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"])?
     let seen: Set<str> = Set.new()
     let paths: Vec<str> = []
@@ -207,6 +207,8 @@ fn source_paths(root: str, listing: Option<str>) -> (Vec<str>, Vec<Change>) need
             paths.push(move path)
         }
     }
+    // A file added and committed since the listing appears only among the changes.
+    for c in changes { if is_source(c.path) && seen.insert(c.path.clone()) { paths.push(c.path.clone()) } }
     paths.sort()
     (move paths, move untracked)
 }
@@ -222,7 +224,7 @@ fn read_sources(root: str, move paths: Vec<str>) -> Vec<Source> needs { std.task
 }
 
 fn tree(root: str) -> Vec<Source> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let (paths, _) = source_paths(root, .None)?
+    let (paths, _) = source_paths(root, .None, [])?
     read_sources(root, move paths)?
 }
 
