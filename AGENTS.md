@@ -23,7 +23,7 @@ Run the affected project’s checks and repeat the scan. Moving, splitting or re
 
 | What to check | How it is checked |
 | --- | --- |
-| Types and the change check, before each commit | Run `fleet offload bun run check` on Nico’s fleet or `bun run check` in a standalone checkout. This checks, lints, tests and builds the Blood package and runs the command’s regression test. |
+| Types and the change check, before each commit | Run `fleet offload bun run check` on Nico’s fleet or `bun run check` in a standalone checkout. This checks, lints and builds the Blood package and tests the built command. |
 | A change to detection or output | Follow the [scanner checks](src/AGENTS.md#checking-a-change). The typecheck cannot establish which copies are found. |
 
 ## Environment
