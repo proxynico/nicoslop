@@ -62,7 +62,7 @@ fn default_base(root: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.E
     fail Problem { message: "no default branch found: pass --base <ref>" }
 }
 
-struct Comparison { root: str, base: str, since: str, diff: Option<str> = .None, listing: Option<str> = .None }
+struct Comparison { root: str, base: str, since: str, listing: Option<str> = .None }
 
 // Ask about the whole checkout even when invoked from a subfolder.
 fn together(asked: str) -> Option<Comparison> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -70,26 +70,21 @@ fn together(asked: str) -> Option<Comparison> needs { std.sys.Process, std.sys.F
     let refs: Vec<str> = ["rev-parse", "--show-toplevel", "--revs-only", "HEAD...$from"]
     if asked.is_empty() { refs.append_move(["--abbrev-ref", from.clone()]) }
     let commands: Vec<std.sys.Command> = []
-    // Compare to HEAD speculatively. Resolving the branch twice can mix two
-    // merge bases if a fetch moves it without changing the working tree.
-    let diff = change_args(["--no-relative", "--end-of-options", "HEAD", "--"])
     let list: Vec<str> = ["--no-literal-pathspecs", "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--full-name", "--", ":/"]
-    for args in [refs, diff, list] { commands.push(git_command(".", args) ?? return .None) }
+    for args in [refs, list] { commands.push(git_command(".", args) ?? return .None) }
     // Without origin/HEAD, origin/main is the next default. Asking about both saves a round.
     if asked.is_empty() { commands.push(git_command(".", ["rev-parse", "--show-toplevel", "--revs-only", "HEAD...origin/main"]) ?? return .None) }
-    let results = std.sys.run_capture_batch(commands, 4) ?? return .None
+    let results = std.sys.run_capture_batch(commands, 3) ?? return .None
     if !(results.all { r => r.status is .Code(0) && !r.truncated }) { return .None }
     // A symmetric range prints both tips and each merge base prefixed with ^. Git leaves out a name it can't find.
     let lines = std.text.from_utf8_lossy(results[0].stdout).split("\n")
     let next = asked.is_empty() && lines.len() == 2
-    if next { lines = std.text.from_utf8_lossy(results[3].stdout).split("\n") }
+    if next { lines = std.text.from_utf8_lossy(results[2].stdout).split("\n") }
     if lines.len() != (if asked.is_empty() && !next { 6 } else { 5 }) || !lines[3].starts_with("^") { return .None }
     let base = if next { "origin/main" } else if asked.is_empty() { lines[4].clone() } else { asked.clone() }
     if base.is_empty() || base.starts_with("^") { return .None }
-    let since = lines[3][1..].clone()
-    let changes: Option<str> = if lines[2] == since { .Some(std.text.from_utf8_lossy(results[1].stdout)) } else { .None }
-    let listing = std.text.from_utf8_lossy(results[2].stdout)
-    .Some(Comparison { root: lines[0].clone(), base, since, diff: changes, listing: .Some(listing) })
+    let listing = std.text.from_utf8_lossy(results[1].stdout)
+    .Some(Comparison { root: lines[0].clone(), base, since: lines[3][1..].clone(), listing: .Some(listing) })
 }
 
 fn comparison(asked: str) -> Comparison needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
@@ -296,14 +291,8 @@ fn snapshot(root: str, rev: str) -> Vec<Source> needs { std.sys.Process, std.sys
     files
 }
 
-fn change_args(from: Vec<str>) -> Vec<str> {
-    let args: Vec<str> = ["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=AMR"]
-    args.append_cloned(from)
-    args
-}
-
-fn changed(root: str, since: str, diff: Option<str>) -> Vec<Change> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let raw = diff ?? git_text(root, change_args(["--end-of-options", since.clone(), "--"]))?
+fn changed(root: str, since: str) -> Vec<Change> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let raw = git_text(root, ["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=AMR", "--end-of-options", since.clone(), "--"])?
     let fields = raw.split_views("\0")
     let changes: Vec<Change> = []
     let at = 0u64

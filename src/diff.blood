@@ -109,8 +109,8 @@ fn diff_report(base: str, files: u64, added: DiffSection, partial: DiffSection, 
 }
 
 fn run_diff(asked: str) -> Report needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let Comparison { root, base, since, diff, listing } = comparison(asked)?
-    let paths = changed(root, since, diff)?
+    let Comparison { root, base, since, listing } = comparison(asked)?
+    let paths = changed(root, since)?
     let (sources, untracked) = source_paths(root, listing)?
     for change in move untracked { paths.push(move change) }
     let files = if (paths.any { p => is_source(p.path) }) { read_sources(root, move sources)? } else { [] }
