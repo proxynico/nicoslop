@@ -100,48 +100,62 @@ fn group_mass(group: Vec<Occ>) -> u64 {
     size * (group.len() - 1)
 }
 
-// At least half this copy lies inside a single place in the outer group.
+struct Coverage { by_file: Vec<Vec<(u64, Occ)>>, groups: u64 = 0 }
+
+// Only groups with a place in the same file can cover this stretch.
 // For exact matches, a shorter stretch shared by more files can't cover a longer one.
-fn group_covers(outer: Vec<Occ>, o: Occ, loose: bool) -> bool {
+fn covering(coverage: Coverage, o: Occ, loose: bool) -> Vec<u64> {
+    let found: Vec<u64> = []
     let size = o.end - o.start
-    for p in outer {
-        if p.file != o.file || (!loose && p.end - p.start < size) { continue }
+    for place in coverage.by_file[o.file] {
+        let p = place.1
+        if !loose && p.end - p.start < size { continue }
         let start = std.num.max(p.start, o.start)
         let end = std.num.min(p.end, o.end)
-        if end > start && (end - start) * 2 >= size { return true }
+        if end > start && (end - start) * 2 >= size { found.push(place.0) }
     }
-    false
+    found
 }
 
-fn group_reported(groups: Vec<Vec<Occ>>, group: Vec<Occ>, loose: bool) -> bool {
-    groups.any { outer => group.all { o => group_covers(outer, o, loose) } }
+// All places must be covered by one and the same earlier group.
+fn group_reported(coverage: Coverage, group: Vec<Occ>, loose: bool) -> bool {
+    let outer = covering(coverage, group[0], loose)
+    for i in 1..group.len() {
+        if outer.is_empty() { return false }
+        let next = covering(coverage, group[i], loose)
+        outer.retain { id => next.contains(id) }
+    }
+    !outer.is_empty()
 }
 
-priv fn ranked_groups(move groups: Vec<Vec<Occ>>, keep_covered: bool, loose: bool, exact: Vec<Vec<Occ>>) -> Vec<Vec<Occ>> {
+priv fn ranked_groups(move groups: Vec<Vec<Occ>>, keep_covered: bool, loose: bool, mut coverage: Coverage) -> Vec<Vec<Occ>> {
     groups.sort_by { a, b => group_mass(b).cmp(group_mass(a)) }
-    if keep_covered { return move groups }
     let kept: Vec<Vec<Occ>> = []
     for group in move groups {
-        if !group_reported(exact, group, loose) && !group_reported(kept, group, loose) {
-            kept.push(move group)
-        }
+        if !keep_covered && group_reported(coverage, group, loose) { continue }
+        for o in group { coverage.by_file[o.file].push((coverage.groups, o)) }
+        coverage.groups += 1
+        kept.push(move group)
     }
     kept
 }
 
-fn same_copy(a: Occ, b: Occ) -> bool {
-    a.file == b.file && a.start == b.start && a.end == b.end
+// A distinct stretch of code, with the exact groups covering it and the loose groups holding it.
+struct Spot { occ: Occ, exact: Vec<u64>, groups: Vec<u64> }
+
+fn spot_id(mut ids: Map<(u64, u64, u64), ()>, mut spots: Vec<Spot>, exact: Coverage, o: Occ) -> u64 {
+    let id = ids.ensure((o.file, o.start, o.end), ())
+    if id == spots.len() { spots.push(Spot { occ: o, exact: covering(exact, o, true), groups: [] }) }
+    id
 }
 
-fn has_copy(group: Vec<Occ>, o: Occ) -> bool {
-    group.any { p => same_copy(p, o) }
-}
+fn shares_any(a: Vec<u64>, b: Vec<u64>) -> bool { a.any { x => b.contains(x) } }
 
 // A chain of matches doesn't make its two ends alike.
-fn fits_group(scans: Vec<Scan>, exact: Vec<Vec<Occ>>, o: Occ, group: Vec<Occ>) -> bool {
+fn fits_group(content: Vec<Content>, spots: Vec<Spot>, o: u64, group: Vec<u64>, mut work: Alignment) -> bool {
     for p in group {
-        if (exact.any { g => group_covers(g, o, true) && group_covers(g, p, true) }) { return false }
-        if !similar_pair(scans, o, p) { return false }
+        if shares_any(spots[o].exact, spots[p].exact) { return false }
+        if similar_match(content, spots[o].occ, spots[p].occ, mut work) != .Full { return false }
     }
     true
 }
@@ -150,27 +164,35 @@ fn pair_size(pair: (Occ, Occ)) -> u64 {
     std.num.max(pair.0.end - pair.0.start, pair.1.end - pair.1.start)
 }
 
-fn loose_groups(scans: Vec<Scan>, exact: Vec<Vec<Occ>>, touching: Set<str>) -> Vec<Vec<Occ>> {
-    let pairs = similar_pairs(scans, touching)
+fn loose_groups(scans: Vec<Scan>, exact: Coverage, touching: Set<str>) -> Vec<Vec<Occ>> needs { std.tasks.Tasks } {
+    let Matched { pairs, content, work } = similar_pairs(scans, touching)
     pairs.sort_by { a, b => pair_size(b).cmp(pair_size(a)) }
-    let groups: Vec<Vec<Occ>> = []
+    let groups: Vec<Vec<u64>> = []
+    let ids: Map<(u64, u64, u64), ()> = Map.new()
+    let spots: Vec<Spot> = []
     for pair in pairs {
-        let a = pair.0
-        let b = pair.1
-        if same_copy(a, b) || group_lines(scans, a) < MIN_LOOSE_LINES || group_lines(scans, b) < MIN_LOOSE_LINES { continue }
-        if (groups.any { g => has_copy(g, a) && has_copy(g, b) }) { continue }
-        let joined = for group in mut groups {
-            let has_a = has_copy(group, a)
-            if !has_a && !has_copy(group, b) { continue }
-            let other = if has_a { b } else { a }
-            if fits_group(scans, exact, other, group) {
-                group.push(other)
+        if group_lines(scans, pair.0) < MIN_LOOSE_LINES || group_lines(scans, pair.1) < MIN_LOOSE_LINES { continue }
+        let a = spot_id(mut ids, mut spots, exact, pair.0)
+        let b = spot_id(mut ids, mut spots, exact, pair.1)
+        if a == b || shares_any(spots[a].groups, spots[b].groups) { continue }
+        let near = spots[a].groups.clone()
+        near.append_copy(spots[b].groups)
+        near.sort()
+        let joined = for id in near {
+            let other = if spots[a].groups.contains(id) { b } else { a }
+            if fits_group(content, spots, other, groups[id], mut work) {
+                groups[id].push(other)
+                spots[other].groups.push(id)
                 break true
             }
         } else { false }
-        if !joined && fits_group(scans, exact, b, [a]) { groups.push([a, b]) }
+        if !joined && fits_group(content, spots, b, [a], mut work) {
+            spots[a].groups.push(groups.len())
+            spots[b].groups.push(groups.len())
+            groups.push([a, b])
+        }
     }
-    groups
+    groups.map { group => group.map { i => spots[i].occ } }
 }
 
 fn copy_text(scans: Vec<Scan>, o: Occ) -> str {
@@ -203,13 +225,14 @@ fn make_cluster(scans: Vec<Scan>, group: Vec<Occ>, loose: bool) -> Cluster {
 @derive(Copy)
 enum Scope { Report, Draft, Before }
 
-fn clusters(scans: Vec<Scan>, scope: Scope, touching: Set<str>) -> Vec<Cluster> {
+fn clusters(scans: Vec<Scan>, scope: Scope, touching: Set<str>) -> Vec<Cluster> needs { std.tasks.Tasks } {
     let keep_covered = scope is .Draft
-    let exact = ranked_groups(merge_runs(scans), keep_covered, false, [])
+    let coverage = Coverage { by_file: Vec.filled(scans.len(), Vec.new<(u64, Occ)>()) }
+    let exact = ranked_groups(merge_runs(scans), keep_covered, false, mut coverage)
     let result = exact.map { group => make_cluster(scans, group, false) }
     if !(scope is .Before) {
-        let similar = loose_groups(scans, exact, touching)
-        for group in ranked_groups(move similar, keep_covered, true, exact) {
+        let similar = loose_groups(scans, coverage, touching)
+        for group in ranked_groups(move similar, keep_covered, true, mut coverage) {
             result.push(make_cluster(scans, group, true))
         }
     }

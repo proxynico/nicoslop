@@ -300,14 +300,17 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
+function repo(path: string, ...args: string[]) {
+  return execFileSync(cli, ['-C', path, 'repo', '--json', ...args], {
+    env: { ...process.env, TMPDIR: join(path, '.git') },
+  });
+}
+
 test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {
   try {
     writeFileSync(join(root, 'a.' + ext), a);
     writeFileSync(join(root, 'b.' + ext), b);
-    const report = execFileSync(cli, ['-C', root, 'repo', '--json'], {
-      env: { ...process.env, TMPDIR: join(root, '.git') },
-    });
-    const scan = JSON.parse(report.toString());
+    const scan = JSON.parse(repo(root).toString());
     expect(scan.files).toBe(2);
     expect(scan.groups).toBe(kind === 'none' ? 0 : 1);
     if (kind !== 'none') {
@@ -318,5 +321,38 @@ test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {
     }
   } finally {
     for (const file of ['a.', 'b.']) rmSync(join(root, file + ext), { force: true });
+  }
+});
+
+test('matching preserves loose groups, ranges and order across conflicting renames and edits', () => {
+  const path = mkdtempSync(join(tmpdir(), 'nicoslop-match-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: path });
+    // Keep the same edits across runs. The 54 and 18 copies straddle the 50-copy cutoff.
+    let seed = 7;
+    const pick = (n: number) => (seed = seed * 16807 % 2147483647) % n;
+    for (let i = 0; i < 54; i++) writeFileSync(join(path, 'common' + i + '.ts'), source);
+    for (let i = 0; i < 18; i++) {
+      const x = 'x' + i, y = 'y' + i;
+      const body: string[] = [];
+      for (let j = 0; j < 24; j++) {
+        const k = pick(4) ? j : pick(24);
+        const a = pick(3) ? x : y;
+        const line = `step${k}(${a}.field${k}, ${y}, ${x}.data${k}, ${a}, ${y});`;
+        switch (pick(9)) {
+          case 0: continue;
+          case 1: body.push(line); break;
+          case 2: body.splice(-1, 0, line); continue;
+        }
+        body.push(line);
+      }
+      const edited = `export function f${i}(${x}, ${y}) {\n${body.join('\n')}\n}\n`;
+      writeFileSync(join(path, i + '.ts'), edited + source.replace('Math.min', 'Math.max'));
+    }
+    const report = repo(path, '--limit', '100000');
+    // Pin all 26 groups from 1ee7b9b (24 loose, up to eight places each), including ranges and order.
+    expect(Bun.CryptoHasher.hash('sha256', report, 'hex')).toBe('ab9d3c43556503c1f007bd8bf295e728eee0110ca00ca901cef602ede1d20044');
+  } finally {
+    rmSync(path, { recursive: true, force: true });
   }
 });

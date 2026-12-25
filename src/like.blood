@@ -124,7 +124,7 @@ fn like_covered(prior: LikeMatch, yours: Vec<Place>, theirs: Vec<Place>) -> bool
     true
 }
 
-fn like_matches(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> Vec<LikeMatch> {
+fn like_matches(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> Vec<LikeMatch> needs { std.tasks.Tasks } {
     let matches: Vec<LikeMatch> = []
     for group in clusters(scans, .Draft, Set.new()) {
         let yours: Vec<Place> = []
@@ -161,7 +161,7 @@ fn like_matches(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> 
     matches
 }
 
-fn like_report(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> Report {
+fn like_report(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> Report needs { std.tasks.Tasks } {
     let matches = like_matches(scans, files, mine, target)
     let too_small = matches.is_empty() && !like_checkable(scans, files, mine, target)
     let scope = plural(files, "file", "files")
