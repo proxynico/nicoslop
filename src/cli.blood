@@ -128,15 +128,13 @@ fn run(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.os.Libc, Directory, st
         std.sys.Stdio.write_out("$path\n")?
         return 0
     }
-    let root = repo_root(".")?
     let report = if opts.command == "repo" {
-        let scans = scan_sources(tree(root)?)
+        let scans = scan_sources(tree(repo_root(".")?)?)
         repo_report(scans, opts.limit)
     } else if opts.command == "like" {
-        run_like(root, opts.positional[0])?
+        run_like(repo_root(".")?, opts.positional[0])?
     } else {
-        let base = if opts.base.is_empty() { default_base(root)? } else { opts.base.clone() }
-        run_diff(root, base, merge_base(root, base)?)?
+        run_diff(opts.base)?
     }
     if opts.json {
         let pretty = std.json.format_pretty(report.json) catch { std.json.Bad { .. } => fail Problem { message: "invalid report" } }
