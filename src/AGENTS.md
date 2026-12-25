@@ -6,7 +6,7 @@ The parser follows TypeScript 6.0.3's own scanner and parser, including how they
 
 [saved.blood](saved.blood) saves scans by file type and exact text, and reuses them across branches. Bump `SCAN_VERSION` when parsing or serialization changes.
 
-[clusters.blood](clusters.blood) groups identical and nearly identical code. [similar.blood](similar.blood) finds loose matches. Preserve names that change what code calls or displays, including imports, property keys, JSX tags and on-screen text. Keep approximate matches advisory. Every place in a loose group must match every other place.
+[clusters.blood](clusters.blood) groups identical and nearly identical code. [similar.blood](similar.blood) finds loose matches. Preserve names that change what code calls or displays, including imports, property keys, JSX tags and on-screen text. Keep approximate matches advisory. Every place in a loose group must match every other place. Word numbers, candidate order and the tie rule decide which matches win, so work spread over cores must come back in scan order. One test pins a full report by its digest. Update the digest only when you meant to change what counts as a copy.
 
 [cli.blood](cli.blood) owns text, JSON and exit codes. Count and label the places the reader can actually see. For external drafts, measure the requested lines against the draft’s own code. The wrapper added for parsing contributes no evidence of a copy.
 
