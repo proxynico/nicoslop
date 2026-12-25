@@ -2,6 +2,8 @@
 
 nicoslop finds copied TypeScript and JavaScript. The [README](README.md) shows how to run it and read its output.
 
+**Finished.** Don’t improve or repair it. If a fault of its own costs a real project more than ten minutes, makes an agent change code wrongly or gives Nico a wrong claim, tell Nico it’s time to take it off every change.
+
 ## Read when
 
 - Scanning another author’s checkout? Start from a trusted folder with the [safe invocation](README.md#install).
