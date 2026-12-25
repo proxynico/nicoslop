@@ -1,10 +1,12 @@
 namespace nicoslop
 
 // Keep Git's NUL separators and blob lengths intact until each file is decoded.
-fn git_bytes(root: str, args: Vec<str>, input: str) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+fn git_bytes(root: str, args: Vec<str>, input: str, move env: Option<Vec<str>> = .None, move stdout: std.sys.Stream = .Capture) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
     let .Some(git) = std.sys.which("git", .BinaryOnly) else { fail Problem { message: "git not found in PATH" } }
     let cmd = std.sys.command(git)
     cmd.args = ["-C", root.clone(), "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "--no-pager"]
+    cmd.env = move env
+    cmd.stdout = move stdout
     for arg in args { std.sys.arg(mut cmd, arg) }
     let out = std.bytes.Bytes.new()
     let result = try {
@@ -182,8 +184,33 @@ fn tree(root: str) -> Vec<Source> needs { std.tasks.Tasks, std.sys.Process, std.
     read_sources(root, move paths)?
 }
 
+// List locally to avoid fetching one blob per size, then let Git fetch replacements or retry a refused batch.
+fn snapshot_tree(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let args: Vec<str> = ["ls-tree", "-r", "-l", "-z", "--end-of-options", rev.clone()]
+    let env: Vec<str> = ["GIT_NO_LAZY_FETCH=1"]
+    for entry in std.os.environ_bytes() {
+        let line = entry.to_str() ?? return git_text(root, args)?
+        if !line.starts_with("GIT_NO_LAZY_FETCH=") { env.push(move line) }
+    }
+    let bytes = git_bytes(root, args, "", .Some(move env)) ?? return git_text(root, args)?
+    let raw = std.text.from_utf8_lossy(bytes)
+    if !raw.contains(" BAD\t") { return raw }
+    let missing = ""
+    for entry in raw.split_views("\0") {
+        let tab = entry.find("\t") ?? continue
+        if !entry[..tab].ends_with(" BAD") { continue }
+        let fields = entry[..tab].clone().split_whitespace()
+        if fields.len() != 4 || fields[1] != "blob" { continue }
+        missing.push(fields[2])
+        missing.push("\n")
+    }
+    if missing.is_empty() { return raw }
+    let _ = git_bytes(root, ["pack-objects", "--stdout", "-q", "--window=0"], missing, .None, .Null) ?? std.bytes.Bytes.new()
+    git_text(root, args)?
+}
+
 fn snapshot(root: str, rev: str) -> Vec<Source> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let raw = git_text(root, ["ls-tree", "-r", "-l", "-z", "--end-of-options", rev.clone()])?
+    let raw = snapshot_tree(root, rev)?
     let paths: Vec<str> = []
     let ids = ""
     for entry in raw.split_views("\0") {
