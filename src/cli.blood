@@ -108,7 +108,7 @@ fn repo_report(scans: Vec<Scan>, limit: u64) -> Report {
     Report { text: move text, json: move json, found: false }
 }
 
-fn run(args: Vec<str>) -> u8 needs { std.os.Libc, Directory, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+fn run(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.os.Libc, Directory, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let offset = 0u64
     if !args.is_empty() && args[0] == "-C" {
         if args.len() < 2 { fail Problem { message: "-C needs a directory" } }
@@ -146,7 +146,7 @@ fn run(args: Vec<str>) -> u8 needs { std.os.Libc, Directory, std.sys.Process, st
 }
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    provide { std.os.Libc, Directory } {
+    provide { std.os.Libc, Directory, std.tasks.PoolTasks } {
         run(std.os.args()) catch {
             Problem { message } => { std.sys.Stdio.eprintln("nicoslop: $message"); 2 },
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("nicoslop: output failed"); 2 }

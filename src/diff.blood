@@ -108,7 +108,7 @@ fn diff_report(base: str, files: u64, added: DiffSection, partial: DiffSection, 
     Report { text, json, found }
 }
 
-fn run_diff(root: str, base: str, since: str) -> Report needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+fn run_diff(root: str, base: str, since: str) -> Report needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
     let paths = changed(root, since)?
     let (sources, untracked) = source_paths(root)?
     for change in move untracked { paths.push(move change) }

@@ -143,7 +143,7 @@ fn page_groups(scans: Vec<Scan>, groups: Vec<Cluster>, slug: str, blob: str) -> 
     "$tiles</div>$list</details>"
 }
 
-fn page_repo(dir: str, mut used: Set<str>) -> PageRepo needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+fn page_repo(dir: str, mut used: Set<str>) -> PageRepo needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
     let root = repo_root(dir)?
     let base = default_base(root)?
     let rev = rev_parse(root, base)?
@@ -235,7 +235,7 @@ fn render_page(repos: Vec<PageRepo>, day: std.time.Date) -> str {
     """
 }
 
-fn run_page(dirs: Vec<str>, out: str) -> str needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
+fn run_page(dirs: Vec<str>, out: str) -> str needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Problem } {
     let repos: Vec<PageRepo> = []
     let used: Set<str> = Set.new()
     for dir in dirs { repos.push(page_repo(dir, mut used)?) }

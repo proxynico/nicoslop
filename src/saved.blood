@@ -11,28 +11,26 @@ fn tokens_on_lines(s: Scan, first: u64, count: u64) -> (u64, u64) {
     (a, b)
 }
 
-fn scan_sources(move files: Vec<Source>) -> Vec<Scan> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
-    let scans = Vec.with_capacity<Scan>(files.len())
+fn scan_sources(move files: Vec<Source>) -> Vec<Scan> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let assumed = Set.new<str>()
     let dir = private_cache()
-    for file in move files {
-        if dir.is_empty() {
-            scans.push(scan_file(move file, assumed))
-            continue
-        }
+    // Use fewer workers on small trees. Otherwise let idle workers take the next file.
+    let batch = if files.len() < 32 { 8u64 } else { 1u64 }
+    let scans = std.tasks.par_map_dynamic(files, batch) { file =>
+        if dir.is_empty() { return scan_data(file, assumed) }
         // Keep up to four revisions of each path. A collision only evicts a scan.
         let name = std.hash.xxh64(file.path, 0)
         let key = std.hash.xxh64(file.text, name)
         let path = "$dir/$name-${key % 4}"
-        if load_scan(path, key) is .Some(scan) {
-            scan.path = move file.path
-            scan.text = move file.text
-            scans.push(move scan)
-        } else {
-            let scan = scan_file(move file, assumed)
-            save_scan(path, key, mut scan)
-            scans.push(move scan)
-        }
+        if load_scan(path, key) is .Some(scan) { return scan }
+        let scan = scan_data(file, assumed)
+        save_scan(path, key, scan)
+        move scan
+    }
+    // The map preserves order, so each scan can take its original text without copying it.
+    for i in 0..files.len() {
+        scans[i].path = std.mem.take(mut files[i].path)
+        scans[i].text = std.mem.take(mut files[i].text)
     }
     move scans
 }
@@ -62,14 +60,9 @@ fn load_scan(path: str, key: u64) -> Option<Scan> needs { std.sys.Fs } {
     .Some(move parsed)
 }
 
-fn save_scan(path: str, key: u64, mut scan: Scan) needs { std.sys.Fs } {
+fn save_scan(path: str, key: u64, scan: Scan) needs { std.sys.Fs } {
     let data = std.buf.new<u8>()
-    // Keep the source text and path out of the on-disk record.
-    let path_field = std.mem.take(mut scan.path)
-    let text = std.mem.take(mut scan.text)
     scan.pack(mut data)
-    scan.path = move path_field
-    scan.text = move text
     let bytes = std.bytes.Bytes.new()
     bytes.push_u64_le(std.hash.xxh64(data.view_of(), key ^ SCAN_VERSION))
     bytes.push_bytes(data.view_of())
