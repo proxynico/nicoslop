@@ -37,4 +37,10 @@ jobs:
           mkdir sdk
           tar -xzf blood.tgz -C sdk
           echo "$RUNNER_TEMP/sdk" >> "$GITHUB_PATH"
+      # Compiling from scratch is most of this job. Blood matches each saved piece by its code, settings and exact Clang.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood/objs
+          key: blood-0.0.20-${{ hashFiles('src/*.blood') }}
+          restore-keys: blood-0.0.20-
       - run: bun run check
