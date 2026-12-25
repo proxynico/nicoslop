@@ -1,13 +1,23 @@
 namespace nicoslop
 
-// Keep Git's NUL separators and blob lengths intact until each file is decoded.
-fn git_bytes(root: str, args: Vec<str>, input: str, move env: Option<Vec<str>> = .None, move stdout: std.sys.Stream = .Capture) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+fn git_command(root: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } fails { Problem } {
     let .Some(git) = std.sys.which("git", .BinaryOnly) else { fail Problem { message: "git not found in PATH" } }
+    // Apple's launcher starts the Git selected by Xcode. Respect an explicit override.
+    if std.os.macos() && git == "/usr/bin/git" && std.sys.Env.var("DEVELOPER_DIR") is .None {
+        let selected = std.sys.Fs.resolve("/var/db/xcode_select_link/usr/bin/git") ?? git
+        git = std.sys.which(selected, .BinaryOnly) ?? git
+    }
     let cmd = std.sys.command(git)
     cmd.args = ["-C", root.clone(), "-c", "core.quotePath=false", "-c", "core.fsmonitor=false", "--no-pager"]
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+// Keep Git's NUL separators and blob lengths intact until each file is decoded.
+fn git_bytes(root: str, args: Vec<str>, input: str, move env: Option<Vec<str>> = .None, move stdout: std.sys.Stream = .Capture) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let cmd = git_command(root, args)?
     cmd.env = move env
     cmd.stdout = move stdout
-    for arg in args { std.sys.arg(mut cmd, arg) }
     let out = std.bytes.Bytes.new()
     let result = try {
         if !input.is_empty() { std.sys.Process.ignore_sigpipe() }
@@ -52,8 +62,40 @@ fn default_base(root: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.E
     fail Problem { message: "no default branch found: pass --base <ref>" }
 }
 
-fn merge_base(root: str, base: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    git_text(root, ["merge-base", "--", "HEAD", base.clone()])?.trim()
+struct Comparison { root: str, base: str, since: str, listing: Option<str> = .None }
+
+// Ask about the whole checkout even when invoked from a subfolder.
+fn together(asked: str) -> Option<Comparison> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let from = if asked.is_empty() { "origin/HEAD" } else { asked }
+    let refs: Vec<str> = ["rev-parse", "--show-toplevel", "--revs-only", "HEAD...$from"]
+    if asked.is_empty() { refs.append_move(["--abbrev-ref", from.clone()]) }
+    let commands: Vec<std.sys.Command> = []
+    let list: Vec<str> = ["--no-literal-pathspecs", "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--full-name", "--", ":/"]
+    for args in [refs, list] { commands.push(git_command(".", args) ?? return .None) }
+    // Without origin/HEAD, origin/main is the next default. Asking about both saves a round.
+    if asked.is_empty() { commands.push(git_command(".", ["rev-parse", "--show-toplevel", "--revs-only", "HEAD...origin/main"]) ?? return .None) }
+    let results = std.sys.run_capture_batch(commands, 3) ?? return .None
+    if !(results.all { r => r.status is .Code(0) && !r.truncated }) { return .None }
+    // A symmetric range prints both tips and each merge base prefixed with ^. Git leaves out a name it can't find.
+    let lines = std.text.from_utf8_lossy(results[0].stdout).split("\n")
+    let next = asked.is_empty() && lines.len() == 2
+    if next { lines = std.text.from_utf8_lossy(results[2].stdout).split("\n") }
+    if lines.len() != (if asked.is_empty() && !next { 6 } else { 5 }) || !lines[3].starts_with("^") { return .None }
+    let base = if next { "origin/main" } else if asked.is_empty() { lines[4].clone() } else { asked.clone() }
+    if base.is_empty() || base.starts_with("^") { return .None }
+    let listing = std.text.from_utf8_lossy(results[1].stdout)
+    .Some(Comparison { root: lines[0].clone(), base, since: lines[3][1..].clone(), listing: .Some(listing) })
+}
+
+fn comparison(asked: str) -> Comparison needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    if std.sys.Env.var("GIT_DIR") is .None && std.sys.Env.var("GIT_WORK_TREE") is .None {
+        if together(asked) is .Some(result) { return move result }
+    }
+    // Unusual layouts, ambiguous ranges, old Git and errors need the original order.
+    let root = repo_root(".")?
+    let base = if asked.is_empty() { default_base(root)? } else { asked.clone() }
+    let since = git_text(root, ["merge-base", "--", "HEAD", base.clone()])?.trim()
+    Comparison { root, base, since }
 }
 
 fn rev_parse(root: str, rev: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
@@ -152,8 +194,8 @@ fn git_read_source(root: str, path: str) -> Option<Source> needs { std.sys.Fs } 
 }
 
 // Ask Git once for both the comparison set and new files in a change.
-fn source_paths(root: str) -> (Vec<str>, Vec<Change>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let raw = git_text(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"])?
+fn source_paths(root: str, listing: Option<str>, changes: Vec<Change>) -> (Vec<str>, Vec<Change>) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let raw = listing ?? git_text(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"])?
     let seen: Set<str> = Set.new()
     let paths: Vec<str> = []
     let untracked: Vec<Change> = []
@@ -165,6 +207,8 @@ fn source_paths(root: str) -> (Vec<str>, Vec<Change>) needs { std.sys.Process, s
             paths.push(move path)
         }
     }
+    // A file added and committed since the listing appears only among the changes.
+    for c in changes { if is_source(c.path) && seen.insert(c.path.clone()) { paths.push(c.path.clone()) } }
     paths.sort()
     (move paths, move untracked)
 }
@@ -180,7 +224,7 @@ fn read_sources(root: str, move paths: Vec<str>) -> Vec<Source> needs { std.task
 }
 
 fn tree(root: str) -> Vec<Source> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let (paths, _) = source_paths(root)?
+    let (paths, _) = source_paths(root, .None, [])?
     read_sources(root, move paths)?
 }
 
@@ -295,11 +339,53 @@ fn git_code_changed(before: Scan, after: Scan, h: Hunk) -> bool {
     false
 }
 
-fn line_hunks(root: str, since: str, old: str, before: Scan, after: Scan) -> Vec<Hunk> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
-    let patch = git_text(root, [
-        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text",
-        "--unified=0", "--end-of-options", "$since:$old", "--", after.path.clone()
-    ])?
+fn patch_args() -> Vec<str> {
+    ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--unified=0"]
+}
+
+fn blob_id(text: str) -> str {
+    let hash = std.crypto.Sha1.new()
+    hash.update(std.bytes.of_str("blob ${text.len()}\0"))
+    hash.update(std.bytes.of_str(text))
+    std.text.to_hex(hash.finish().to_vec())
+}
+
+// A tree diff can use the index instead of the file on disk. Take a patch only when
+// Git names the exact path and both blob IDs match the texts we actually scanned.
+fn git_patches(root: str, since: str, paths: [Change]) -> Map<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let found: Map<str, str> = Map.new()
+    if since.len() != 40 { return found }
+    let args = patch_args()
+    args.append_move(["--no-renames", "--diff-filter=M", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", since.clone(), "--"])
+    let names: Map<str, str> = Map.new()
+    for p in paths {
+        if p.old != p.path { continue }
+        args.push(p.path.clone())
+        names.insert("a/${p.path} b/${p.path}", p.path.clone())
+    }
+    if names.len() < 2 { return found }
+    let patch = git_text(root, args) ?? return found
+    // File contents have a leading sign. Only Git writes an unprefixed header.
+    for part in "\n$patch".split_views("\ndiff --git ") {
+        let header: view str = part[..part.find("\n") ?? 0]
+        if names.lookup(header) is .Some(path) { found.insert(path, part.to_owned()) }
+    }
+    found
+}
+
+fn file_patch(root: str, since: str, old: str, before: Scan, after: Scan, patches: Map<str, str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    // Git drops carriage returns when it compares one file, but can keep them when it compares several.
+    let plain = !before.text.contains("\r") && !after.text.contains("\r")
+    if plain && old == after.path && !before.path.is_empty() && patches.get_view(old) is .Some(patch) {
+        let index = "index ${blob_id(before.text)}..${blob_id(after.text)} "
+        if patch.matches_at((patch.find("\n") ?? 0) + 1, index) { return patch.to_owned() }
+    }
+    let args = patch_args()
+    args.append_move(["--end-of-options", "$since:$old", "--", after.path.clone()])
+    git_text(root, args)?
+}
+
+fn line_hunks(patch: str, before: Scan, after: Scan) -> Vec<Hunk> fails { Problem } {
     let hunks: Vec<Hunk> = []
     for line in patch.split_views("\n") {
         if !line.starts_with("@@ -") { continue }

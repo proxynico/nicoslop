@@ -108,9 +108,10 @@ fn diff_report(base: str, files: u64, added: DiffSection, partial: DiffSection, 
     Report { text, json, found }
 }
 
-fn run_diff(root: str, base: str, since: str) -> Report needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+fn run_diff(asked: str) -> Report needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+    let Comparison { root, base, since, listing } = comparison(asked)?
     let paths = changed(root, since)?
-    let (sources, untracked) = source_paths(root)?
+    let (sources, untracked) = source_paths(root, listing, paths)?
     for change in move untracked { paths.push(move change) }
     let files = if (paths.any { p => is_source(p.path) }) { read_sources(root, move sources)? } else { [] }
     let current: Map<str, u64> = Map.new()
@@ -127,7 +128,18 @@ fn run_diff(root: str, base: str, since: str) -> Report needs { std.tasks.Tasks,
     let loose = DiffSection {}
     if touching.is_empty() { return diff_report(base, 0, added, partial, loose) }
     let scans = scan_sources(move files)
-    let before: Vec<Scan> = if moved.is_empty() { [] } else { scan_sources(snapshot(root, since)?) }
+    let before: Vec<Scan> = []
+    if !moved.is_empty() {
+        // Compare the actual old text. Git may have applied filters or replaced an object.
+        let other: Vec<Source> = []
+        for file in move snapshot(root, since)? {
+            if current.lookup(file.path) is .Some(i) && scans[i].text == file.text {
+                before.push(scans[i].clone())
+            } else { other.push(move file) }
+        }
+        before.append_move(scan_sources(move other))
+        before.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    }
     let previous: Map<str, u64> = Map.new()
     for i in 0..before.len() { previous.insert(before[i].path.clone(), i) }
     let groups = clusters(scans, .Report, touching)
@@ -145,11 +157,19 @@ fn run_diff(root: str, base: str, since: str) -> Report needs { std.tasks.Tasks,
     }
     let changes: Map<u64, Vec<Hunk>> = Map.new()
     let missing = Scan { path: "", text: "", tokens: [], windows: [], lines: [0], locals: [], top: [] }
-    for p in paths {
-        let .Some(file) = moved.lookup(p.old) else { continue }
-        if !reached.contains(file) { continue }
-        let prior: view Scan = if previous.lookup(p.old) is .Some(i) { before[i] } else { missing }
-        changes.insert(file, line_hunks(root, since, p.old, prior, scans[file])?)
+    let wanted = paths.filter { p => if moved.lookup(p.old) is .Some(file) { reached.contains(file) } else { false } }
+    // Bound both the command line and the patch text kept in memory.
+    let at = 0u64
+    while at < wanted.len() {
+        let end = std.num.min(at + 16, wanted.len())
+        let patches = git_patches(root, since, wanted[at..end])
+        for p in wanted[at..end] {
+            let .Some(file) = moved.lookup(p.old) else { continue }
+            let prior: view Scan = if previous.lookup(p.old) is .Some(i) { before[i] } else { missing }
+            let patch = file_patch(root, since, p.old, prior, scans[file], patches)?
+            changes.insert(file, line_hunks(patch, prior, scans[file])?)
+        }
+        at = end
     }
     for group in groups {
         let rows: Vec<DiffRow> = []

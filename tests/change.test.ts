@@ -80,6 +80,14 @@ test('the change check follows renamed copies to their current source lines', ()
     git('commit', '-qm', 'Four sections');
     writeFileSync(join(root, 'b.tsx'), renamed.replace('* 2', '* 3'));
     check({ partial: [group('nearly_identical', 8, 'edited', { 'b.tsx': true, 'a.tsx': false, 'c.tsx': false })] });
+    // Git compares Windows line endings one way for a single file and another for several.
+    const windows = (name: string, text: string) => writeFileSync(join(root, name), text.replaceAll('\n', '\r\n'));
+    for (const name of ['first.ts', 'second.ts']) windows(name, source);
+    git('add', '.');
+    git('commit', '-qm', 'Windows line endings');
+    writeFileSync(join(root, '.gitattributes'), '* text=auto\n');
+    for (const name of ['first.ts', 'second.ts']) windows(name, edited);
+    check({ added: [group('identical', 6, 'new', { 'first.ts': true, 'second.ts': true })] });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
