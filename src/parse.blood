@@ -251,18 +251,25 @@ fn make_windows(lists: Vec<Vec<Item>>, norms: Vec<Norm>) -> Vec<Occ> {
 }
 
 fn scan_file(move source: Source, assumed: Set<str>) -> Scan {
+    let scan = scan_data(source, assumed)
+    scan.path = move source.path
+    scan.text = move source.text
+    move scan
+}
+
+// The saved scan excludes the caller's path and text.
+fn scan_data(source: Source, assumed: Set<str>) -> Scan {
     let typed = source.path.ends_with(".ts") || source.path.ends_with(".mts") || source.path.ends_with(".cts")
     let p = parse(source.text, !typed, !typed && !source.path.ends_with(".tsx"))
     let order = p.order()
     let b = p.bindings(order)
     let r = read(p, b, assumed)
-    let result = Scan { path: source.path, text: "", lines: [0], tokens: r.tokens, windows: [], locals: [], top: [] }
+    let result = Scan { path: "", text: "", lines: [0], tokens: r.tokens, windows: [], locals: [], top: [] }
     result.windows = make_windows(p.lists_of(order, r.ranges), r.norms)
     for name in b.scopes.keys_view() { result.locals.push(name.clone()) }
     for name in b.top.items_view() { result.top.push(name.clone()) }
     for i in 0..source.text.len() {
         if source.text.byte(i) == '\n' { result.lines.push(i + 1) }
     }
-    result.text = source.text
     result
 }

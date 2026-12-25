@@ -167,15 +167,17 @@ fn source_paths(root: str) -> (Vec<str>, Vec<Change>) needs { std.sys.Process, s
     (move paths, move untracked)
 }
 
-fn read_sources(root: str, move paths: Vec<str>) -> Vec<Source> needs { std.sys.Fs } fails { Problem } {
+fn read_sources(root: str, move paths: Vec<str>) -> Vec<Source> needs { std.tasks.Tasks, std.sys.Fs } fails { Problem } {
     let files: Vec<Source> = []
-    for path in move paths {
-        if git_read_source(root, path)? is .Some(file) { files.push(move file) }
+    // Report the first error in path order, even if a later read fails sooner.
+    let results = std.tasks.par_map_dynamic(paths, 8) { path => try git_read_source(root, path) }
+    for result in move results {
+        if (move result)? is .Some(file) { files.push(move file) }
     }
     move files
 }
 
-fn tree(root: str) -> Vec<Source> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
+fn tree(root: str) -> Vec<Source> needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Env } fails { Problem } {
     let (paths, _) = source_paths(root)?
     read_sources(root, move paths)?
 }

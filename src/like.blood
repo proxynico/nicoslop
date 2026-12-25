@@ -205,7 +205,7 @@ fn like_report(scans: Vec<Scan>, files: u64, mine: u64, target: LikeTarget) -> R
     Report { text, json, found }
 }
 
-fn run_like(root: str, target: str) -> Report needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Problem } {
+fn run_like(root: str, target: str) -> Report needs { std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Problem } {
     let query = parse_target(target)?
     let sources = tree(root)?
     let files = sources.len()
