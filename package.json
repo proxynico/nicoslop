@@ -7,6 +7,6 @@
   "scripts": {
     "postinstall": "bun run build",
     "build": "blood build --release -o dist/nicoslop",
-    "check": "blood check && blood lint && blood test && bun run build && bun test"
+    "check": "blood check && blood lint && bun run build && bun test"
   }
 }

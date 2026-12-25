@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,14 @@ const source = [
   '  return Math.round(sum / Math.max(capped.length, 1));',
   '}',
 ].join('\n') + '\n';
+const section = `export function Total(rows: Row[]) {
+  const labels = rows.filter(r => /[a-z]/.test(r.label))
+  const chosen = labels.map(r => r.amount * 2)
+  return <section title="Summary">
+    <h2>Total</h2>
+    <Amount<number> value={chosen.reduce((sum, v) => sum + v, 0)} />
+  </section>
+}`;
 
 test('the change check follows renamed copies to their current source lines', () => {
   const root = mkdtempSync(join(tmpdir(), 'nicoslop-change-'));
@@ -23,18 +31,18 @@ test('the change check follows renamed copies to their current source lines', ()
   const git = (...args: string[]) => execFileSync('git', [
     '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args,
   ], { cwd: root, env, stdio: 'pipe' });
-  function check(untouched?: string) {
-    const result = Bun.spawnSync([cli, '-C', root, '--base', 'HEAD', '--json'], { env });
+  // A copy of whole files. Each place says whether the change added or edited it.
+  const group = (kind: string, lines: number, mark: 'new' | 'edited', places: Record<string, boolean>) => ({
+    kind, lines, places: Object.entries(places).map(([path, marked]) => ({ path, startLine: 1, endLine: lines, [mark]: marked })),
+  });
+  function check({ added = [], partial = [] }: { added?: object[]; partial?: object[] } = {}) {
+    // A stuck scanner can take 8 GB in five seconds, so don't let it run for the whole test's thirty.
+    const result = Bun.spawnSync([cli, '-C', root, '--base', 'HEAD', '--json'], { env, timeout: 5_000, killSignal: 'SIGKILL' });
     expect(result.stderr.toString()).toBe('');
-    expect(result.exitCode).toBe(untouched ? 1 : 0);
+    expect(result.exitCode).toBe(added.length + partial.length ? 1 : 0);
     const report = JSON.parse(result.stdout.toString());
-    expect(report.added).toEqual([]);
-    expect(report.partial).toEqual(untouched ? [{
-      kind: 'identical', lines: 6, places: [
-        { path: 'author.ts', startLine: 1, endLine: 6, edited: true },
-        { path: untouched, startLine: 1, endLine: 6, edited: false },
-      ],
-    }] : []);
+    expect(report.added).toEqual(added);
+    expect(report.partial).toEqual(partial);
   }
   try {
     git('init', '-q');
@@ -53,12 +61,25 @@ test('the change check follows renamed copies to their current source lines', ()
     writeFileSync(join(root, 'author.ts'), source + 'export const note = `section\u2028@@ -2,4 +2,4 @@`;\n');
     check();
     writeFileSync(join(root, 'author.ts'), edited);
-    check(to);
+    check({ partial: [group('identical', 6, 'edited', { 'author.ts': true, [to]: false })] });
     git('mv', to, 'moved.test.ts');
     check();
     git('mv', 'moved.test.ts', to);
     writeFileSync(join(root, to), edited);
     check();
+    // A renamed parameter is still a copy. Other text on screen is not.
+    const renamed = section.replaceAll('rows', 'items');
+    git('rm', '-qf', 'author.ts', to);
+    git('mv', '00noise.ts', 'noise.ts');
+    writeFileSync(join(root, 'a.tsx'), section);
+    writeFileSync(join(root, 'b.tsx'), renamed);
+    writeFileSync(join(root, 'c.tsx'), section.replaceAll('rows', 'lines'));
+    writeFileSync(join(root, 'd.tsx'), renamed.replace('Total</', 'Sum</'));
+    check({ added: [group('nearly_identical', 8, 'new', { 'a.tsx': true, 'b.tsx': true, 'c.tsx': true })] });
+    git('add', '.');
+    git('commit', '-qm', 'Four sections');
+    writeFileSync(join(root, 'b.tsx'), renamed.replace('* 2', '* 3'));
+    check({ partial: [group('nearly_identical', 8, 'edited', { 'b.tsx': true, 'a.tsx': false, 'c.tsx': false })] });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -109,6 +130,7 @@ for (const declaration of [
 ]) beforeTwin(declaration, declaration, 'tsx');
 const card = source.replace('  const positive', `  const el = <Box footer={${jsx}} />;\n  const positive`);
 copy('JSX attribute', card, card.replaceAll('rows', 'entries'), 7, 'nearly_identical', 'tsx');
+copy('changed text on screen', section, section.replace('Total</', 'Sum</'), 8, 'loosely_similar', 'tsx');
 
 for (const expr of ['<Box>{function () {} / rates.fuel / 2}</Box>', '`price: ${\nfunction () {} / rates.fuel / 2}`']) {
   const view = source.replace('const positive', `const label = ${expr};\n  const positive`);
@@ -262,10 +284,16 @@ const guess = source.replace(/.*/, 'export {}; const r = await / 1; const z = /;
 copy('a guess given up at a decorated parameter', guess, guess.replaceAll('rows', 'entries'), 7, 'nearly_identical');
 copy('statements read twice', 'import a from "a";\nawait@ a();\n' + source, 'export {};', 0, 'none');
 
+// Creating a repository takes longer than scanning two files, so the cases share one.
+let root: string;
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), 'nicoslop-parser-'));
+  execFileSync('git', ['init', '-q'], { cwd: root });
+});
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
 test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {
-  const root = mkdtempSync(join(tmpdir(), 'nicoslop-parser-'));
   try {
-    execFileSync('git', ['init', '-q'], { cwd: root });
     writeFileSync(join(root, 'a.' + ext), a);
     writeFileSync(join(root, 'b.' + ext), b);
     const report = execFileSync(cli, ['-C', root, 'repo', '--json'], {
@@ -281,6 +309,6 @@ test.each(cases)('parser handles %s', (_, a, b, kind, size, ext) => {
       expect(match.places.map((place: { path: string }) => place.path)).toEqual(['a.' + ext, 'b.' + ext]);
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    for (const file of ['a.', 'b.']) rmSync(join(root, file + ext), { force: true });
   }
 });
