@@ -34,7 +34,7 @@ The command is a native Blood executable that calls Git. Bun runs the developmen
 
 ## Publish
 
-On the final commit, use `sudxcontrol lane` as described in [sudxhome’s merge procedure](https://github.com/sudx-io/sudxhome/blob/main/approvals.md). To verify an update on a machine, run its installed command after its linked checkout pulls `main` and runs `bun install` to build the executable and `bun link` to refresh its target.
+On the final commit, use `sudxhome lane` as described in [sudxhome’s merge procedure](https://github.com/sudx-io/sudxhome/blob/main/approvals.md). To verify an update on a machine, run its installed command after its linked checkout pulls `main` and runs `bun install` to build the executable and `bun link` to refresh its target.
 
 When refreshing Nico’s shared copy report, upload the result as `nicoslop-copies.html` to preserve the existing link.
 
