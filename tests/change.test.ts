@@ -216,6 +216,8 @@ test('Git display settings and source lines that resemble headers cannot hide ed
   write('twin.ts', source);
   repo.commit('Two copies');
   for (const before of [text, text.replace('-- a/twin.ts', '++ b/twin.ts')]) {
+    // On the second pass Git returns both patches together. Only one copy changes.
+    if (before !== text) write('twin.ts', source + 'export const outside = 1;\n');
     write('one file.ts', before);
     expect(json(0).partial).toEqual([]);
     write('one file.ts', before.replace('Math.min', 'Math.max'));
@@ -249,24 +251,31 @@ test('the base copy comes from Git, even if the bytes on disk look unchanged', (
   expect(edited(1)).toEqual(['a.ts']);
 });
 
-test('two checkouts with the same name still have distinct links to each copy', () => {
-  using repo = fixture();
-  const { root, git, write, run } = repo;
-  git('init', '-q', '-b', 'main');
-  write('a.ts', source);
-  write('b.ts', source);
-  repo.commit('One group');
-  run(0, 'page', '.', '.', '--out', 'report.html');
-  const html = readFileSync(join(root, 'report.html'), 'utf8');
-  const links = Array.from(html.matchAll(/href="#([^"]+)"/g), m => m[1]);
-  const ids = Array.from(html.matchAll(/ id="([^"]+)"/g), m => m[1]);
-  expect(new Set(links).size).toBe(4);
-  expect(ids.sort()).toEqual(links.sort());
+test('each same-named checkout links to its own copies, even after a second collision', () => {
+  using repo = fixture(), other = fixture(), third = fixture();
+  const checkouts = [repo, other, third];
+  for (const [index, checkout] of checkouts.entries()) {
+    checkout.git('init', '-q', '-b', 'main');
+    checkout.write(`a${index}.ts`, source);
+    checkout.write(`b${index}.ts`, source);
+    checkout.commit('One group');
+  }
+  repo.run(0, 'page', ...checkouts.map(c => c.root), '--out', 'report.html');
+  const html = readFileSync(join(repo.root, 'report.html'), 'utf8');
+  const sections = [...html.matchAll(/<section id="([^"]+)">(.*?)<\/section>/gs)];
+  expect(sections).toHaveLength(checkouts.length);
+  const targets = sections.map(([, id, body]) => {
+    expect(html).toContain(`href="#${id}"`);
+    const target = body.match(/class="tile [^"]+" href="#([^"]+)"/)![1];
+    expect(body).toContain(`<details class="grp" id="${target}">`);
+    return target;
+  });
+  expect(new Set([...sections.map(m => m[1]), ...targets]).size).toBe(2 * checkouts.length);
+  for (const i of checkouts.keys()) expect(sections.filter(m => m[2].includes(`a${i}.ts`))).toHaveLength(1);
   // Clicking the same link twice doesn't fire a second hashchange.
   const script = html.match(/<script>(.*?)<\/script>/s)![1];
   const group = { tagName: 'DETAILS', open: false, scrollIntoView() {} };
-  const location = { hash: '#' + links.find(id => id.endsWith('-1')) };
-  expect(location.hash).toEndWith('-1');
+  const location = { hash: '#' + targets[0] };
   const link = new EventTarget();
   const doc = Object.assign(link, {
     getElementById: (id: string) => id === location.hash.slice(1) ? group : null,
