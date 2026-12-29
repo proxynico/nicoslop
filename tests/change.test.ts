@@ -265,20 +265,21 @@ test('each same-named checkout links to its own copies, even after a second coll
   const html = readFileSync(join(repo.root, 'report.html'), 'utf8');
   const sections = [...html.matchAll(/<section id="([^"]+)">(.*?)<\/section>/gs)];
   expect(sections).toHaveLength(checkouts.length);
-  const links = (text: string) => Array.from(text.matchAll(/href="#([^"]+)"/g), m => m[1]).sort();
-  const ids = (text: string) => Array.from(text.matchAll(/ id="([^"]+)"/g), m => m[1]).sort();
-  const targets = ids(html);
+  // With no remote, the only link in each section is its one group tile.
+  const groups = sections.map(([, , body]) => {
+    const id = body.match(/<details class="grp" id="([^"]+)">/)![1];
+    expect(body.match(/<a\b[^>]*>/g)).toEqual([expect.stringContaining(`href="#${id}"`)]);
+    return id;
+  });
+  const targets = [...sections.map(m => m[1]), ...groups].sort();
   expect(new Set(targets).size).toBe(2 * checkouts.length);
-  expect(links(html)).toEqual(targets);
-  for (const [, , body] of sections) {
-    expect(links(body)).toHaveLength(1);
-    expect(links(body)).toEqual(ids(body));
-  }
+  expect(Array.from(html.matchAll(/href="#([^"]+)"/g), m => m[1]).sort()).toEqual(targets);
+  expect(Array.from(html.matchAll(/ id="([^"]+)"/g), m => m[1]).sort()).toEqual(targets);
   for (const i of checkouts.keys()) expect(sections.filter(m => m[2].includes(`a${i}.ts`))).toHaveLength(1);
   // Clicking the same link twice doesn't fire a second hashchange.
   const script = html.match(/<script>(.*?)<\/script>/s)![1];
   const group = { tagName: 'DETAILS', open: false, scrollIntoView() {} };
-  const location = { hash: '#' + links(sections[0][2])[0] };
+  const location = { hash: '#' + groups[0] };
   const link = new EventTarget();
   const doc = Object.assign(link, {
     getElementById: (id: string) => id === location.hash.slice(1) ? group : null,
