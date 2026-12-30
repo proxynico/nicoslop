@@ -6,8 +6,14 @@ import { focusLines, guidance, locationOf, outcome, scope, titleOf } from './evi
 const usage = `bun review/run.ts [-C dir] [--base ref | like file[:from-to] | repo [--limit n] | page [dirs...]] [--out new.html]
 Without --out, print the evidence here. Use --out for a local comparison including source. Page requires --out.`
 
-const safe = (s: string) => s.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
-  c => c === '\\' ? '\\\\' : '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+const controls = /[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g
+const escapeControls = (s: string) => s.replace(controls,
+  c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+
+// Printable paths can be fed back to like. Quote unsafe labels to distinguish
+// them from actual filenames containing a literal escape sequence.
+const safe = (s: string) => s.search(controls) < 0 ? s : escapeControls(JSON.stringify(s))
+const excerpt = (s: string) => escapeControls(s.replaceAll('\\', '\\\\'))
 
 export function brief(scan: ReturnType<typeof inspect>) {
   const lines = [safe(scope(scan))]
@@ -18,7 +24,7 @@ export function brief(scan: ReturnType<typeof inspect>) {
     if (focus?.length) lines.push(`  Current differences · ${Math.min(6, focus.length)} of ${focus.length} lines`)
     for (const p of group.places) {
       lines.push(`  ${p.role.padEnd(9)}  ${safe(locationOf(p))}`)
-      for (const i of focus?.slice(0, 6) ?? []) lines.push(`             ${p.startLine + i}  ${safe(p.code[i])}`)
+      for (const i of focus?.slice(0, 6) ?? []) lines.push(`             ${p.startLine + i}  ${excerpt(p.code[i])}`)
     }
     if (!focus) lines.push('  Compare full ranges. No line alignment assumed.')
     else if (!focus.length) lines.push('  Same text across the reported lines.')

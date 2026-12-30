@@ -160,4 +160,13 @@ test('line endings do not crowd the actual change out of the terminal', () => {
   const both = f.run(0, 'repo')
   expect(both).toContain('EUR\\u0009')
   expect(both).toContain('EUR\\\\u0009')
+  writeFileSync(join(f.root, 'one\\copy.js'), raw('EUR\t'))
+  const address = f.run(0, 'repo').match(/one\S+\.js:\d+-\d+/)![0]
+  expect(address).toBe('one\\copy.js:1-9')
+  expect(f.run(1, 'like', address)).toContain('one\\copy.js:1-9')
+  for (const name of ['two\tcopy.js', 'two\\tcopy.js']) writeFileSync(join(f.root, name), text)
+  const labels = f.run(0, 'repo')
+  expect(labels).toContain('"two\\tcopy.js:1-9"')
+  expect(labels).toContain('  two\\tcopy.js:1-9')
+  expect(labels).not.toContain('\t')
 })

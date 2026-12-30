@@ -4,7 +4,7 @@ An optional reader for nicoslop. Nothing installs or runs automatically. The nat
 
 Build the [original](../README.md#install) with `bun run build`. From this trusted checkout, try a disposable shipping example with `bun review/demo.ts harbor.html`. Open that file offline. It includes an invented project, native results, and fees computed from the two fixed example functions. The sample controls and saved comparisons between commands are specific to that example.
 
-For real work, run the reader from this trusted directory. Each invocation inspects one scope. Use a new output name each time.
+For real work, run the reader from this trusted directory. Each invocation inspects one scope. Use a new output name each time. As with the native command, prefix a directory named like an option with `./`, for example `page ./-h`. For paths containing control characters use `--json` to recover the actual text.
 
 ```sh
 bun review/run.ts -C /path/to/project --base origin/main
