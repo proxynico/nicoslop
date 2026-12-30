@@ -157,5 +157,5 @@ summary { padding: 10px 0 }
   .items { max-height: 420px }
 }
 @media (prefers-reduced-motion:reduce) {
-  *, .address::before { transition: none }
+  button, .address::before { transition: none }
 }

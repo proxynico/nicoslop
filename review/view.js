@@ -76,7 +76,7 @@ function visit() {
   if (defaultPage && scan.repos && !original) {
     const summary = el('details', 'repos', el('summary', '', 'Projects and revisions'))
     for (const r of scan.repos)
-      summary.append(el('p', '', `${r.name} · ${r.count} groups · ${r.revision}`))
+      summary.append(el('p', '', `${r.name} · ${r.count} ${r.count === 1 ? 'group' : 'groups'} · ${r.revision}`))
     work.append(summary)
   }
   if (focus) document.querySelector(focus)?.focus({ preventScroll: true })
@@ -102,7 +102,10 @@ function showOriginal() {
   const source = el('div', 'raw')
   source.append(el('pre', 'terminal', scan.original))
   const refs = new Map()
-  for (const g of scan.groups) for (const p of g.places) refs.set(locationOf(p), p)
+  for (const g of scan.groups) for (const p of g.places) {
+    const prefix = g.type === 'like' ? p.role + ' · ' : ''
+    refs.set(prefix + locationOf(p), p)
+  }
   if (refs.size) source.append(el('h2', '', 'Source excerpts'))
   for (const [label, p] of refs)
     source.append(el('details', '', el('summary', '', label), sourceCode(p)))
@@ -302,17 +305,19 @@ function draftText() {
     if (g.type === 'partial') lines.push(guidance(g))
     if (g.name) lines.unshift(`${g.name} · ${g.revision}`)
     const focus = focusLines(g)
-    const edited = g.places.filter(p => p.edited)
+    const example = g === trialGroup()
     for (const p of g.places) {
       const choice = note.choices.get(p)
       const status = choice ?? (p.edited === false ? 'Review' : p.role)
       lines.push(`${status}  ${locationOf(p)}`)
       for (const i of focus && focus.length <= 3 ? focus : []) {
         lines.push(`  Line ${p.startLine + i} now  ${p.code[i].trim()}`)
-        if (choice === 'Update' && edited.length === 1 && g.kind === 'identical')
-          lines.push(`  Match ${edited[0].path}  ${edited[0].code[i].trim()}`)
+        // A reported line can include unrelated code. Only the fixed example
+        // has a known replacement, and even there the reader has to choose it.
+        if (example && choice === 'Update')
+          lines.push(`  Proposed  ${g.places.find(place => place.edited).code[i].trim()}`)
       }
-      if (g === trialGroup()) lines.push(`  ${days}d sample  ${fees(p).join(' · ')}`)
+      if (example) lines.push(`  ${days}d sample  ${fees(p).join(' · ')}`)
       if (p.href) lines.push(p.href)
     }
     if (note.choices.has(g)) lines.push(note.choices.get(g) + ' · ' + g.places.map(p => p.path).join(', '))
@@ -336,7 +341,7 @@ function notePreview() {
   reason.oninput = () => { state().comment = reason.value }
   const lines = el('div', 'decisions')
   for (const [key, action] of note.choices)
-    lines.append(el('div', '', el('strong', '', action + ' '), key === group ? 'this group' : key.path))
+    lines.append(el('div', '', el('strong', '', action + ' '), key === group ? 'this group' : locationOf(key)))
   if (!note.choices.size) lines.append(group.type === 'partial' ? 'Which places should change together?' : 'Should these share code?')
   const footer = el('div', 'note', el('div', 'between', el('h2', '', 'Draft only'), undoButton),
     lines, reason, button('Review note', showDraft, 'primary'))

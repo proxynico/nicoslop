@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 
 export const scanner = join(import.meta.dir, '../dist/nicoslop')
 type Span = { path: string, startLine: number, endLine: number, edited?: boolean, new?: boolean }
@@ -19,11 +19,11 @@ function run(dir: string, args: string[], stdin?: Uint8Array) {
   return { status: result.exitCode, text: result.stdout.toString() }
 }
 
-export function committed(dirs: string[]) {
+export function committed(dirs: string[], dir = '.') {
   const temp = mkdtempSync(join(tmpdir(), 'nicoslop-page-'))
   try {
     const path = join(temp, 'original.html')
-    run('.', ['page', ...dirs, '--out', path])
+    run(dir, ['page', ...dirs, '--out', path])
     // The embedded, offline copy needs neither of the hosted icons.
     const html = readFileSync(path, 'utf8').replace(/<link rel="(?:icon|apple-touch-icon)"[^>]*>/g, '')
     return { mode: 'page', title: 'Default branch', html }
@@ -37,13 +37,13 @@ function sources(root: string, draftPath?: string, stdin?: Uint8Array) {
   return (p: Span, role: string) => {
     const draft = role === 'Yours'
     const piped = draft && p.path === '(stdin)' && stdin != null
-    const path = piped ? '' : realpathSync(draft && draftPath ? draftPath : resolve(root, p.path))
+    const path = piped ? '' : realpathSync.native(draft && draftPath ? draftPath : resolve(root, p.path))
     if (!draft && root !== '/' && !path.startsWith(root + '/'))
       throw Error(`Outside checkout: ${p.path}`)
     let lines = files.get(path)
     if (!lines) {
       const source = piped ? Buffer.from(stdin).toString() : readFileSync(path, 'utf8')
-      lines = source.split('\n')
+      lines = source.split(/\r?\n/)
       files.set(path, lines)
     }
     if (p.startLine < 1 || p.endLine > lines.length || p.startLine > p.endLine)
@@ -79,7 +79,8 @@ export function inspect(dir: string, args: string[], withOriginal: boolean, stdi
   // Native 'like' normalizes tracked files to the root but leaves external
   // drafts as typed. Reopen only the explicit input, relative to its caller.
   const target = r.query?.startLine ? args[1].replace(/:\d+(?:-\d+)?$/, '') : args[1]
-  const draft = r.query && target !== '-' ? resolve(realpathSync(dir), target) : undefined
+  // Let the filesystem follow directory links before interpreting a subsequent "..".
+  const draft = r.query && target !== '-' ? (isAbsolute(target) ? target : `${dir}/${target}`) : undefined
   const load = () => collect(r, sources(root, draft, stdin))
   const groups = load()
   let original = ''

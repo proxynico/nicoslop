@@ -92,6 +92,18 @@ test('current files, escaped text, external drafts and advisory-only matches', (
   expect(run(0)).toContain('Advisory only')
   writeFileSync(join(f.dir, 'external.js'), block)
   expect(run(1, 'like', '../external.js:1-8')).toContain('a.js:1-8')
+  // Entering a directory link and then its parent must reach the same
+  // project and draft as the scanner, even with a namesake in this root.
+  const other = join(f.dir, 'neighbor')
+  mkdirSync(join(other, 'inner'), { recursive: true })
+  git('-C', other, 'init', '-q', '-b', 'main')
+  git('-C', other, 'commit', '--allow-empty', '-qm', 'Neighbor')
+  symlinkSync(join(other, 'inner'), join(root, 'alias'))
+  writeFileSync(join(other, 'a.js'), block.replace(' + 1', ' + 13'))
+  expect(run(1, 'like', 'alias/../a.js:1-8')).toContain('Math.min(...numbers) + 13')
+  const page = join(f.dir, 'neighbor.html')
+  run(0, 'page', 'alias/..', '--out', page)
+  expect(readFileSync(page, 'utf8')).toContain('Copied code in neighbor')
   const nested = join(root, 'nested')
   mkdirSync(nested)
   const source = block.replace(' + 1', ' + 1 /* </script> */')
@@ -113,4 +125,29 @@ test('never align shifted, truncated or advisory ranges', () => {
   expect(focusLines({ places: [a, { code: ['b'] }] })).toBeNull()
   expect(focusLines({ places: [a, { ...b, truncated: true }] })).toBeNull()
   expect(focusLines({ places: [a, b], kind: 'loosely_similar' })).toBeNull()
+})
+
+test('line endings do not crowd the actual change out of the terminal', () => {
+  using f = fixture()
+  const text = `export function price(days) {
+  const daily = 40
+  const period = Math.max(0, days)
+  const nights = Math.ceil(period)
+  const net = Math.round(nights * daily)
+  const cents = net * 100
+  const currency = "EUR"
+  return currency + Math.max(0, Math.floor(cents)).toString()
+}
+`
+  const windows = text.replaceAll('\n', '\r\n')
+  writeFileSync(join(f.root, 'a.js'), windows)
+  writeFileSync(join(f.root, 'b.js'), windows)
+  f.git('add', '.')
+  f.git('commit', '-qm', 'Two prices')
+  writeFileSync(join(f.root, 'a.js'), text.replace('EUR', 'HKD'))
+  const report = f.run(1)
+  expect(report).toContain('1 of 1 lines')
+  expect(report).toContain('7    const currency = "HKD"')
+  expect(report).toContain('7    const currency = "EUR"')
+  expect(report).not.toContain('\\r')
 })

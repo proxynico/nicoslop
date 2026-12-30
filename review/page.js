@@ -1,6 +1,9 @@
 // Read the *one* native snapshot. Never substitute a fresh working-tree scan.
 export function fromPage(html) {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
+  // The native excerpt stops just before the last LF. On Windows that
+  // leaves a CR which the HTML parser would turn into an extra line.
+  const normalized = html.replace(/\r(?=<\/code>|<span class="more">)/g, '')
+  const doc = new DOMParser().parseFromString(normalized, 'text/html')
   const groups = [], repos = []
   for (const section of doc.querySelectorAll('main > section')) {
     const name = section.querySelector('h2').firstChild.textContent.trimEnd()

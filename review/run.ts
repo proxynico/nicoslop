@@ -1,12 +1,12 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { inspect, committed, scanner } from './scan'
 import { focusLines, guidance, locationOf, outcome, scope, titleOf } from './evidence'
 
 const usage = `bun review/run.ts [-C dir] [--base ref | like file[:from-to] | repo [--limit n] | page [dirs...]] [--out new.html]
 Without --out, print the evidence here. Use --out for a local comparison including source. Page requires --out.`
 
-const safe = (s: string) => JSON.stringify(s).slice(1, -1).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+const safe = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
   c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
 
 export function brief(scan: ReturnType<typeof inspect>) {
@@ -63,7 +63,7 @@ async function main(args: string[]) {
     throw Error(usage)
   if (args[0] === 'page') {
     if (!path) throw Error(usage)
-    return writeReview(path, [committed(args.slice(1).length ? args.slice(1).map(d => resolve(dir, d)) : [dir])])
+    return writeReview(path, [committed(args.slice(1), dir)])
   }
   const input = args[0] === 'like' && args[1] === '-' ? await Bun.stdin.bytes() : undefined
   const scan = inspect(dir, args, !!path, input)
