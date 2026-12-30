@@ -23,7 +23,8 @@ export function committed(dirs: string[], dir = '.') {
   const temp = mkdtempSync(join(tmpdir(), 'nicoslop-page-'))
   try {
     const path = join(temp, 'original.html')
-    run(dir, ['page', ...dirs, '--out', path])
+    const paths = dirs.map(d => d.startsWith('-') ? './' + d : d)
+    run(dir, ['page', ...paths, '--out', path])
     // The embedded, offline copy needs neither of the hosted icons.
     const html = readFileSync(path, 'utf8').replace(/<link rel="(?:icon|apple-touch-icon)"[^>]*>/g, '')
     return { mode: 'page', title: 'Default branch', html }

@@ -320,7 +320,10 @@ function draftText() {
       if (example) lines.push(`  ${days}d sample  ${fees(p).join(' · ')}`)
       if (p.href) lines.push(p.href)
     }
-    if (note.choices.has(g)) lines.push(note.choices.get(g) + ' · ' + g.places.map(p => p.path).join(', '))
+    if (note.choices.has(g)) {
+      const files = new Set(g.places.map(p => p.path))
+      lines.push(note.choices.get(g) + ' · ' + [...files].join(', '))
+    }
     if (!state().comment?.trim() && [...note.choices.values()].some(c => c.startsWith('Keep')))
       lines.push('Open question — why should these stay different?')
     sections.push(lines.join('\n'))

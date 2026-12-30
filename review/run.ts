@@ -6,8 +6,8 @@ import { focusLines, guidance, locationOf, outcome, scope, titleOf } from './evi
 const usage = `bun review/run.ts [-C dir] [--base ref | like file[:from-to] | repo [--limit n] | page [dirs...]] [--out new.html]
 Without --out, print the evidence here. Use --out for a local comparison including source. Page requires --out.`
 
-const safe = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
-  c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+const safe = (s: string) => s.replace(/[\\\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
+  c => c === '\\' ? '\\\\' : '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
 
 export function brief(scan: ReturnType<typeof inspect>) {
   const lines = [safe(scope(scan))]
